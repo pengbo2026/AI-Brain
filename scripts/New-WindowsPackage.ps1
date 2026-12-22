@@ -11,8 +11,10 @@ $destinationPath = [IO.Path]::GetFullPath($Destination)
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('brain-release-' + [guid]::NewGuid().ToString('N'))
 $bundle = Join-Path $stage 'AI-Brain'
 $app = Join-Path $bundle 'app'
+$version = (Get-Content -Raw -LiteralPath "$source/package.json" | ConvertFrom-Json).version
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw '请检查 package.json 版本号。' }
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$tag = "local-$stamp"
+$tag = "v$version-$stamp"
 [IO.Directory]::CreateDirectory($app) | Out-Null
 
 function Write-BundleText([string]$Path, [string]$Text, [bool]$Bom = $false) {
@@ -55,7 +57,7 @@ try {
         'cognition-workflow.mjs','embedding.mjs','entry-fields.mjs','file-parser-client.mjs','model-providers.mjs',
         'agent-bridge.mjs','agent-tasks.mjs','agent-tools.mjs','recap-workflow.mjs','think-chat.mjs','think-data.mjs','think-model.mjs',
         'windows-agent/package.json','windows-agent/package-lock.json','windows-agent/actions.mjs','windows-agent/browser.mjs',
-        'windows-agent/host.mjs','windows-agent/stdio.mjs','windows-agent/confirm.ps1','windows-agent/desktop.ps1',
+        'windows-agent/host.mjs','windows-agent/update.mjs','windows-agent/stdio.mjs','windows-agent/confirm.ps1','windows-agent/desktop.ps1',
         'cognition_agent/package.json','cognition_agent/package-lock.json','cognition_agent/Dockerfile','cognition_agent/.dockerignore',
         'cognition_agent/server.mjs','cognition_agent/contract.mjs'
     )
@@ -100,6 +102,7 @@ try {
     $init.healthcheck = @{disable=$true}
     $init.image = $brain.image
     $brain.ports = @('127.0.0.1:${BRAIN_PORT}:${BRAIN_PORT}')
+    $brain.environment.AI_BRAIN_DISTRIBUTION = 'windows'
     $brain.environment.PORT = '${BRAIN_PORT}'
     $brain.healthcheck.test[-1] = $brain.healthcheck.test[-1].Replace(':4173/', ':${BRAIN_PORT}/')
     $services.'image-ocr'.ports = @('127.0.0.1:${BRAIN_OCR_PORT}:4175')
@@ -124,6 +127,7 @@ try {
         $bat = @('@echo off','cd /d "%~dp0"',('powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "%~dp0app\launch.ps1" ' + $action.Value),'if errorlevel 1 pause','') -join "`r`n"
         Write-BundleText (Join-Path $bundle ($action.Key + '.bat')) $bat
     }
+    Write-BundleText "$app/upgrade.ps1" ([IO.File]::ReadAllText("$PSScriptRoot/share/upgrade.ps1")) $true
     Write-BundleText "$app/launch.ps1" ([IO.File]::ReadAllText("$PSScriptRoot/share/launch.ps1")) $true
     Write-BundleText "$bundle/使用说明.txt" ([IO.File]::ReadAllText("$PSScriptRoot/share/使用说明.txt") -replace '\r?\n',"`r`n") $true
     $forbidden = 'C:[/\\]+Users[/\\]+(?![/\\]|\[\^ \]\+)|[A-Z]:[/\\]+(?!Program Files)[^\r\n]*[/\\]+_管理[/\\]|\b(?:sk-|github_pat_|gh[pousr]_)[\w-]{22,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|postgres://[\w.-]+:[a-zA-Z0-9_-]{8,}@'
@@ -141,14 +145,24 @@ try {
     if ($Installer) {
         $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
         $setup = Join-Path $stage 'AI-Brain-Setup-x64.exe'
+        Write-BundleText "$stage\Version.cs" ('[assembly: System.Reflection.AssemblyVersion("' + $version + '.0")]')
         & $compiler /nologo /target:winexe /platform:x64 /optimize+ /debug- /codepage:65001 /utf8output /warnaserror `
             /reference:System.IO.Compression.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
             "/win32icon:$PSScriptRoot\installer\tree.ico" `
             "/win32manifest:$PSScriptRoot\installer\setup.manifest" "/resource:$stage\bundle.zip,AIBrain.zip" `
-            "/out:$setup" "$PSScriptRoot\installer\Setup.cs"
+            "/out:$setup" "$PSScriptRoot\installer\Setup.cs" "$stage\Version.cs"
         if ($LASTEXITCODE -ne 0) { throw 'Windows 安装程序编译失败。' }
         $archive = Join-Path $destinationPath 'AI-Brain-Setup-x64.exe'
+        $update = Join-Path $destinationPath 'AI-Brain-Update.zip'
+        $release = [ordered]@{
+            version = $version
+            tag = "v$version"
+            installer = @{ name='AI-Brain-Setup-x64.exe'; sha256=(Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant() }
+            package = @{ name='AI-Brain-Update.zip'; sha256=(Get-FileHash -LiteralPath "$stage/bundle.zip").Hash.ToLowerInvariant() }
+        }
+        [IO.File]::Move("$stage/bundle.zip", $update, $true)
         [IO.File]::Move($setup, $archive, $true)
+        Write-BundleText "$destinationPath/latest.json" ($release | ConvertTo-Json -Depth 4)
     } else {
         [IO.File]::Move("$stage/bundle.zip", $archive)
     }

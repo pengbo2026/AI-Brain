@@ -63,7 +63,11 @@ async function run(job) {
   running.set(job.id,ctrl);
   const result={id:job.id};
   try {
-    if(job.operation==='elevate') {
+    if (job.operation === 'open_update_wizard') {
+      if (running.size > 1) throw Error('请先等待本机任务完成。');
+      const {openUpdateWizard} = await import('./update.mjs');
+      result.value = await openUpdateWizard(app, signal);
+    } else if(job.operation==='elevate') {
       if(administrator) throw Error('Windows 执行器已经处于管理员模式。');
       await startElevated();
       result.value={started:true};

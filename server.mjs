@@ -33,6 +33,8 @@ import {
   editLibraryEntry,
   mediaQueueEntries,
   ensureDeletionSchema,
+  ensureAssociationSchema,
+  pool,
   listAnalysisRecords,
   listPendingAnalysisDataIds,
   listTransitEntries,
@@ -58,6 +60,7 @@ import { analysisChunksForConversation, conversationTurnRanges, createConversati
 import { codexObjectTypeForFile, listCodexToolConfigFiles, listWorkspaceFiles, redactSensitiveText } from './codex-file-sources.mjs';
 
 const appDirectory = fileURLToPath(new URL('.', import.meta.url));
+const {version: appVersion} = JSON.parse(await readFile(join(appDirectory, 'package.json'), 'utf8'));
 const publicDirectory = join(appDirectory, 'public');
 const dataRoot = process.env.AI_INFRA_DATA_ROOT || join(appDirectory, '..', 'data');
 const originalDirectory = join(dataRoot, '01_信息库', '原件', 'codex');
@@ -2369,7 +2372,12 @@ const server = createServer(async (request, response) => {
       }
       return;
     }
+    if (request.method === 'GET' && url.pathname === '/api/version') {
+      return jsonResponse(response, 200, { version: appVersion, windows: process.env.AI_BRAIN_DISTRIBUTION === 'windows' });
+    }
     if (request.method === 'GET' && url.pathname === '/api/health') {
+      const schema = !pool ? 'offline' : await Promise.all([ensureDeletionSchema(), ensureAssociationSchema()])
+        .then(() => 'ready', () => 'error');
       const [fileParser, mediaProcessing, analysisAgent] = await Promise.all([
         getFileParserStatus(),
         getMediaProcessingStatus(),
@@ -2377,6 +2385,7 @@ const server = createServer(async (request, response) => {
       ]);
       jsonResponse(response, 200, {
         status: 'ok',
+        version: appVersion, schema,
         storage: 'local-files',
         database: await pingDatabase(),
         embedding: await getEmbeddingStatus(),

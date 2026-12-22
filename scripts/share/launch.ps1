@@ -1,6 +1,6 @@
 # Windows PowerShell 5.1 and PowerShell 7
 param([switch]$Stop, [switch]$Configure, [switch]$PrepareOnly, [switch]$NoBrowser,
-      [switch]$FromSetup, [switch]$InstallDocker, [switch]$Shortcut,
+      [switch]$FromSetup, [switch]$UpgradeStart, [switch]$InstallDocker, [switch]$Shortcut,
       [switch]$ConnectCodex, [switch]$SkipCodex, [string]$CodexHome,
       [ValidateRange(1024,65535)][int]$Port=4173, [ValidateRange(1024,65535)][int]$OcrPort=4175)
 $ErrorActionPreference = 'Stop'
@@ -218,6 +218,7 @@ function Install-Companion {
 }
 
 try {
+    if (!$UpgradeStart -and [IO.File]::Exists((Join-Path $root '.upgrade-pending'))) { throw '升级尚未结束。若曾断电或中断，请重新打开安装器恢复。' }
     if ($ConnectCodex -and $SkipCodex) { throw '请指定一种接入方式。' }
     if (!(Test-Path -LiteralPath $settings)) {
         if ($Stop) { exit 0 }
@@ -245,7 +246,7 @@ try {
         if ($line -match '^([A-Z_]+)=(.+)$') { $config[$Matches[1]] = $Matches[2] }
     }
     if ($config.BRAIN_PROJECT -notmatch '^ai-brain-[a-f0-9]{10}$' -or $config.BRAIN_DB_PASSWORD -notmatch '^[A-F0-9]{64}$' -or $config.AI_INFRA_DATA_DIR -ne '../data') { throw '配置文件损坏，请从备份恢复 app\.env。' }
-    if (!$Stop -and !$PrepareOnly) {
+    if (!$Stop -and !$PrepareOnly -and !$UpgradeStart) {
         if ($ConnectCodex) {
             Set-CodexSource (Find-CodexRoot)
             $config.Remove('BRAIN_SETUP')
@@ -335,6 +336,7 @@ try {
     if (!$ready) { throw '服务仍未就绪，请查看 Docker Desktop 中 AI Brain 的日志。' }
     Write-Host "AI Brain 已就绪  $url"
     if (!$NoBrowser) { Start-Process $url }
+    if ($UpgradeStart) { Install-Companion; exit 0 }
     if ($config.BRAIN_SYNC_PENDING) { Write-Host '[AI Brain] 正在配置本机会话采集' }
     try { Start-SessionSync } catch { Write-Warning "首次采集未完成。请检查采集运行记录后重新启动。$($_.Exception.Message)" }
     Install-Companion

@@ -308,6 +308,13 @@ export function thinkRouter({managementDirectory,codexHome,extractFileContent,js
       if(req.method!=='POST' || !req.headers['content-type']?.startsWith('application/json')) fail('请发送 JSON 操作请求。',415);
       const data=await bodyJson(req);
       if(action==='bridge') return send(await agent.bridge.receive(req,data));
+      if (action === 'upgrade') {
+        if (process.env.AI_BRAIN_DISTRIBUTION !== 'windows' || req.headers.origin !== 'http://' + req.headers.host) {
+          fail('请使用本机 Windows 安装版的设置页面。', 403);
+        }
+        if (active.size || agent.bridge.status().running) fail('请等待当前对话和本机任务完成。', 409);
+        return send(await agent.bridge.call('open_update_wizard', {}, AbortSignal.timeout(150000)));
+      }
       if(action==='tasks') return send(await tasks.change(data));
       if(action==='schedule') {
         if(data.chatId) await getChat(data.chatId);

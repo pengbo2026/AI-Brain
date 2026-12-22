@@ -67,7 +67,11 @@ async function run(work,progress=''){
   try{await work();}catch(e){message(e.message,true);}finally{lock(false);}
 }
 async function load(){
-  const version=++generation;state=null;showList();message('正在读取供应商…');
+  const version=++generation;
+  byId('updatePanel').hidden=scope!=='updates';
+  byId('modelSettings').hidden=scope==='updates';
+  if(scope==='updates')return;
+  state=null;showList();message('正在读取供应商…');
   byId('providerScopeLabel').textContent=scopes[scope]+'使用的模型接口';
   byId('providerRows').replaceChildren();byId('providerAdd').disabled=true;byId('providerRetry').hidden=true;
   try{

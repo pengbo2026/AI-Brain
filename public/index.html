@@ -118,6 +118,7 @@
   <link rel="stylesheet" href="/think-welcome.css">
   <link rel="stylesheet" href="/provider-settings.css">
   <script type="module" src="/provider-settings.mjs"></script>
+  <script type="module" src="/updates.mjs"></script>
   <link rel="stylesheet" href="/agent.css">
   <link rel="stylesheet" href="/bulk-delete.css">
   <link rel="stylesheet" href="/session-browser.css">
@@ -597,12 +598,26 @@
           </dialog>
         </section>
         <section class="panel" id="panel-settings" role="tabpanel" aria-label="设置" hidden>
-          <nav class="provider-scopes" aria-label="模型用途">
+          <nav class="provider-scopes" aria-label="设置分类">
             <button type="button" data-scope="chat" aria-pressed="true"><i data-icon="messages"></i>AI 智库</button>
             <button type="button" data-scope="analysis" aria-pressed="false"><i data-icon="layers"></i>知识与工具分析</button>
             <button type="button" data-scope="cognition" aria-pressed="false"><i data-icon="spark"></i>认知提炼</button>
+            <button type="button" data-scope="updates" aria-pressed="false">关于与更新</button>
           </nav>
-          <div class="provider-body">
+          <section class="provider-body" id="updatePanel" hidden>
+            <header class="provider-toolbar"><div><h3>AI Brain</h3><p id="installedVersion">正在读取当前版本…</p></div>
+              <button type="button" id="checkRelease">检查更新</button>
+            </header>
+            <div class="update-summary">
+              <h4 id="releaseStatus" role="status">点击检查更新，查看 GitHub 正式版。</h4>
+              <button type="button" class="ps-primary" id="installRelease" hidden>下载并打开升级向导</button>
+            </div>
+            <p id="releaseGuide"></p>
+            <details id="releaseNotes" hidden><summary>本次更新内容</summary><div></div></details>
+            <label><input type="checkbox" id="autoRelease"> 打开 AI Brain 时自动检查更新</label>
+            <a href="https://github.com/pengbo2026/AI-Brain/releases" target="_blank" rel="noreferrer">查看发布记录 ↗</a>
+          </section>
+          <div class="provider-body" id="modelSettings">
           <section id="providerLibrary"><header class="provider-toolbar"><div><h3>供应商</h3><p id="providerScopeLabel"></p></div><button class="ps-primary" id="providerAdd" type="button">＋ 添加供应商</button></header>
             <div id="providerRows"></div><button type="button" id="providerRetry" hidden>重新读取</button>
             <section id="providerMcp" aria-label="智能体能力">

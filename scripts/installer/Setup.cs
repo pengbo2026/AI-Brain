@@ -11,7 +11,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("AI Brain 安装向导")]
 [assembly: AssemblyProduct("AI Brain")]
-[assembly: AssemblyVersion("0.1.0.0")]
+
 
 internal static class Package
 {
@@ -19,7 +19,8 @@ internal static class Package
     private static int Main(string[] args)
     {
         // An explicit path allows packaging tests to inspect the exact payload without running Docker.
-        if (args.Length != 0)
+        bool update = args.Length == 2 && args[0] == "--upgrade-from";
+        if (args.Length != 0 && !update)
         {
             if (args.Length != 2 || args[0] != "--extract-to") return 2;
             try { Extract(args[1]); return 0; }
@@ -27,18 +28,39 @@ internal static class Package
         }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new SetupForm());
+        Application.Run(new SetupForm(update ? args[1] : null));
         return 0;
     }
 
-    internal static string Destination(string folder)
+    internal static string ResolveFolder(string folder)
     {
         string path = folder.Trim();
         if (path.Length < 3 || path[1] != ':' || (path[2] != '\\' && path[2] != '/'))
             throw new ArgumentException("请选择本机磁盘上的文件夹。");
         if (path.IndexOfAny(new char[] { ',', '"', '\r', '\n' }) >= 0)
             throw new ArgumentException("请选择不含逗号和引号的文件夹，以便 Docker 挂载目录。");
-        string target = Path.Combine(Path.GetFullPath(path), "AI-Brain");
+        string full = Path.GetFullPath(path);
+        return full.Length > 3 ? full.TrimEnd('\\') : full;
+    }
+
+    internal static string Existing(string folder)
+    {
+        string path = ResolveFolder(folder);
+        foreach (string candidate in new[] { path, Path.Combine(path, "AI-Brain") })
+        {
+            if (File.Exists(Path.Combine(candidate, ".upgrade-pending"))) return candidate;
+            if (!File.Exists(Path.Combine(candidate, @"app\compose.yaml")) &&
+                !File.Exists(Path.Combine(candidate, @"data\_管理\postgres_data\PG_VERSION"))) continue;
+            foreach (string part in new[] { @"app\.env", @"app\launch.ps1", @"app\compose.yaml", @"app\package.json", @"data\_管理\postgres_data\PG_VERSION" })
+                if (!File.Exists(Path.Combine(candidate, part))) throw new IOException("检测到已有目录，缺少 " + part + "。请检查原安装和备份。");
+            return candidate;
+        }
+        return null;
+    }
+
+    internal static string Destination(string folder)
+    {
+        string target = Path.Combine(ResolveFolder(folder), "AI-Brain");
         if (Directory.Exists(target) || File.Exists(target))
             throw new IOException("该位置已有 AI-Brain。已有安装可直接运行其中的「启动 AI Brain.bat」，新安装请选择其他目录。");
         return target;
@@ -106,9 +128,16 @@ internal sealed class SetupForm : Form
     private bool busy;
     private bool complete;
 
-    internal SetupForm()
+    private readonly Label detail = new Label();
+    private string upgradeRoot;
+    private string upgradeStage;
+    private bool restoring;
+    private readonly bool updateOnly;
+
+    internal SetupForm(string existing)
     {
-        Text = "AI Brain 安装向导";
+        updateOnly = existing != null;
+        Text = "AI Brain 安装与更新 · " + Application.ProductVersion;
         Icon = Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
         Font = new Font("Microsoft YaHei UI", 9.5f);
         AutoScaleDimensions = new SizeF(96F, 96F);
@@ -124,7 +153,7 @@ internal sealed class SetupForm : Form
         Controls.Add(header);
         choices.Bounds = new Rectangle(32, 120, 560, 280);
         Controls.Add(choices);
-        var label = new Label { Text = "选择安装位置", Font = new Font(Font.FontFamily, 13, FontStyle.Bold) };
+        var label = new Label { Text = "选择安装位置或已有 AI Brain 文件夹", Font = new Font(Font.FontFamily, 13, FontStyle.Bold) };
         Add(choices, label, 0, 0, 480, 32);
         folder.Font = new Font(Font.FontFamily, 11);
         Add(choices, folder, 2, 39, 445, 32);
@@ -132,7 +161,8 @@ internal sealed class SetupForm : Form
         StyleButton(pick, false);
         Add(choices, pick, 458, 36, 98, 34);
         Add(choices, preview, 0, 80, 555, 46);
-        Add(choices, new Label { Text = "应用、数据库、资料和模型缓存放在这里。已有 Docker 的镜像继续使用原存储位置。", ForeColor = muted }, 0, 128, 553, 43);
+        detail.ForeColor = muted;
+        Add(choices, detail, 0, 128, 553, 46);
         sync.Text = "只读接入本机 Codex 会话，自动采集最近 7 天和后续会话";
         sync.Checked = true;
         Add(choices, sync, 2, 174, 556, 27);
@@ -144,7 +174,7 @@ internal sealed class SetupForm : Form
         pick.Click += delegate {
             using (var dialog = new FolderBrowserDialog())
             {
-                dialog.Description = "选择一个文件夹，安装向导将在里面新建 AI-Brain 目录。";
+                dialog.Description = "新安装选父目录，更新请选择原来的 AI-Brain 文件夹。";
                 if (Directory.Exists(folder.Text)) dialog.SelectedPath = folder.Text;
                 if (dialog.ShowDialog(this) == DialogResult.OK) folder.Text = dialog.SelectedPath;
             }
@@ -162,7 +192,7 @@ internal sealed class SetupForm : Form
         output.Font = new Font("Microsoft YaHei UI", 9);
         Add(this, output, 34, 186, 556, 204);
         status.Visible = output.Visible = progress.Visible = false;
-        Add(this, new Label { Text = "首次部署需要联网。模型密钥由你在应用内填写。", ForeColor = muted }, 32, 423, 335, 49);
+        Add(this, new Label { Text = "更新前请保存工作并等待处理任务结束。", ForeColor = muted }, 32, 423, 335, 49);
         back.Text = "取消";
         StyleButton(back, false);
         back.Click += delegate {
@@ -173,11 +203,12 @@ internal sealed class SetupForm : Form
         action.Text = "开始安装";
         StyleButton(action, true);
         action.Click += async delegate { await Install(); };
-        Add(this, action, 480, 416, 112, 39);
+        Add(this, action, 480, 416, 132, 39);
         AcceptButton = action;
         FormClosing += delegate(object sender, FormClosingEventArgs e) {
             if (busy && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; WindowState = FormWindowState.Minimized; }
         };
+        if (updateOnly) { folder.Text = existing; folder.ReadOnly = true; pick.Enabled = false; }
         ValidateChoice();
     }
 
@@ -228,11 +259,26 @@ internal sealed class SetupForm : Form
     private void ValidateChoice()
     {
         action.Enabled = false;
+        upgradeRoot = null;
+        restoring = false;
+        action.Text = "开始安装";
+        sync.Visible = getDocker.Visible = shortcut.Visible = true;
+        detail.Text = "应用、数据库、资料和模型缓存放在这里。已有 Docker 的镜像继续使用原存储位置。";
         preview.ForeColor = muted;
         if (String.IsNullOrWhiteSpace(folder.Text)) { preview.Text = "请浏览或输入文件夹路径，安装向导将在其中新建 AI-Brain 目录。"; return; }
         try
         {
-            preview.Text = "将安装到  " + Package.Destination(folder.Text);
+            upgradeRoot = Package.Existing(folder.Text);
+            if (upgradeRoot != null)
+            {
+                restoring = File.Exists(Path.Combine(upgradeRoot, ".upgrade-pending"));
+                preview.Text = (restoring ? "检测到中断的升级  " : "已找到原安装  ") + upgradeRoot;
+                sync.Visible = getDocker.Visible = shortcut.Visible = false;
+                detail.Text = restoring ? "先恢复升级前的程序和数据，再重新打开安装器升级。" : "保留四库、对话和原配置。将在安装目录内备份程序和数据，更新时服务会短暂停止。";
+                action.Text = restoring ? "恢复上次安装" : "保留数据升级";
+            }
+            else if (updateOnly) throw new IOException("请检查原安装目录。");
+            else preview.Text = "将安装到  " + Package.Destination(folder.Text);
             preview.ForeColor = green;
             action.Enabled = true;
         }
@@ -253,8 +299,9 @@ internal sealed class SetupForm : Form
     {
         var start = new ProcessStartInfo {
             FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
-            WorkingDirectory = installed,
-            Arguments = @"-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File .\app\launch.ps1 -FromSetup" + options,
+            WorkingDirectory = upgradeStage ?? installed,
+            Arguments = @"-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File " +
+                (upgradeStage == null ? @".\app\launch.ps1 -FromSetup" + options : @".\app\upgrade.ps1" + (restoring ? " -Recover" : "")),
             CreateNoWindow = true, UseShellExecute = false,
             RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
@@ -275,6 +322,8 @@ internal sealed class SetupForm : Form
     {
         if (complete) { Close(); return; }
         if (busy) return;
+        if (upgradeRoot != null && MessageBox.Show(this, (restoring ? "确认恢复升级前的快照？" : "确认备份并升级？请先保存正在进行的工作。") + Environment.NewLine + upgradeRoot,
+            "AI Brain", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         busy = true;
         string selected = folder.Text;
         string options = (sync.Checked ? "" : " -SkipCodex") + (getDocker.Checked ? " -InstallDocker" : "") +
@@ -284,16 +333,22 @@ internal sealed class SetupForm : Form
         status.Text = "正在部署 AI Brain";
         progress.Style = ProgressBarStyle.Marquee;
         action.Enabled = back.Enabled = false;
-        action.Text = "安装中…";
+        action.Text = upgradeRoot == null ? "安装中…" : restoring ? "恢复中…" : "升级中…";
         try
         {
-            if (installed == null) installed = await Task.Run(() => Package.Extract(selected));
+            if (upgradeRoot != null)
+            {
+                string staging = Path.Combine(upgradeRoot, ".update-" + Guid.NewGuid().ToString("N"));
+                upgradeStage = await Task.Run(() => Package.Extract(staging));
+                installed = upgradeRoot;
+            }
+            else if (installed == null) installed = await Task.Run(() => Package.Extract(selected));
             output.AppendText("安装目录  " + installed + Environment.NewLine);
             int result = await Task.Run(() => Deploy(options));
-            if (result != 0) throw new InvalidOperationException("处理上方提示后可以重试。重启电脑后，请使用安装目录中的「启动 AI Brain.bat」。");
+            if (result != 0) throw new InvalidOperationException(upgradeRoot == null ? "处理上方提示后可以重试。重启电脑后，请使用安装目录中的「启动 AI Brain.bat」。" : "升级未完成。请查看上方记录，处理后重新打开安装器。");
             complete = true;
-            status.Text = "AI Brain 已就绪";
-            output.AppendText("请在网页左下角「设置」中添加自己的模型和 API Key。" + Environment.NewLine);
+            status.Text = restoring ? "已恢复上次安装" : "AI Brain 已就绪";
+            if (upgradeRoot == null) output.AppendText("请在网页左下角「设置」中添加自己的模型和 API Key。" + Environment.NewLine);
         }
         catch (Exception ex)
         {
@@ -311,11 +366,23 @@ internal sealed class SetupForm : Form
         }
         finally
         {
+            if (upgradeStage != null)
+            {
+                string path = Path.GetDirectoryName(upgradeStage);
+                if (!complete) { restoring = File.Exists(Path.Combine(installed, ".upgrade-pending")); action.Text = restoring ? "恢复上次安装" : "重试升级"; }
+                try {
+                    if (Path.GetFileName(path).StartsWith(".update-", StringComparison.Ordinal) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
+                        Directory.Delete(path, true);
+                } catch (IOException) { Log("可稍后清理安装临时目录 " + path); }
+                  catch (UnauthorizedAccessException) { Log("可稍后清理安装临时目录 " + path); }
+                upgradeStage = null;
+            }
             busy = false;
             progress.Style = ProgressBarStyle.Continuous;
             progress.Value = complete ? 100 : 0;
             back.Text = installed == null ? "取消" : "打开目录";
-            action.Text = complete ? "完成" : installed == null ? "开始安装" : "继续部署";
+            if (complete) action.Text = "完成";
+            else if (upgradeRoot == null) action.Text = installed == null ? "开始安装" : "继续部署";
             action.Enabled = back.Enabled = true;
             if (installed == null) ValidateChoice();
         }

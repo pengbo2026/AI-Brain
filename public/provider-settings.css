@@ -61,3 +61,13 @@
   .ps-row {flex-wrap:wrap}.ps-actions {flex-wrap:wrap}.provider-modelbar {flex-wrap:wrap}
 }
 
+#updatePanel { padding-block: 24px; line-height: 1.7; font-size: 14px; }
+#updatePanel .update-summary { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: space-between; border-top: 1px solid var(--ps-border); padding-top: 22px; }
+#updatePanel #releaseStatus { color: #16574d; font-size: 17px; }
+#updatePanel :is(p,details div) { color: var(--ps-muted); }
+#updatePanel details div { white-space: pre-wrap; overflow-wrap: anywhere; padding-block: 12px; }
+#updatePanel summary { cursor: pointer; font-weight: 600; }
+#updatePanel label { display: flex; gap: 8px; align-items: center; margin: 24px 0 12px; border-top: 1px solid var(--ps-border); padding-top: 20px; }
+#updatePanel input { width: 16px; height: 16px; accent-color: #16574d; }
+#updatePanel a { color: #146c61; }
+button.has-update::after { content: ''; display: inline-block; width: 7px; height: 7px; margin-left: 6px; border-radius: 50%; background: #c64338; }
