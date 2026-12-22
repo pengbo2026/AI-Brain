@@ -1,5 +1,6 @@
 # Windows PowerShell 5.1 and PowerShell 7
 param([switch]$Stop, [switch]$Configure, [switch]$PrepareOnly, [switch]$NoBrowser,
+      [switch]$FromSetup, [switch]$InstallDocker, [switch]$Shortcut,
       [switch]$ConnectCodex, [switch]$SkipCodex, [string]$CodexHome,
       [ValidateRange(1024,65535)][int]$Port=4173, [ValidateRange(1024,65535)][int]$OcrPort=4175)
 $ErrorActionPreference = 'Stop'
@@ -8,13 +9,45 @@ $root = Split-Path -Parent $PSScriptRoot
 $data = Join-Path $root 'data'
 $settings = Join-Path $PSScriptRoot '.env'
 $utf8 = [Text.UTF8Encoding]::new($false)
+if ($FromSetup) { [Console]::OutputEncoding = $utf8 }
+
+function Find-FreePort([int]$Preferred, [int]$Other = 0) {
+    foreach ($candidate in $Preferred, 0) {
+        if ($candidate -and $candidate -eq $Other) { continue }
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $candidate)
+        $listener.ExclusiveAddressUse = $true
+        try {
+            $listener.Start()
+            if ($listener.LocalEndpoint.Port -ne $Other) { return $listener.LocalEndpoint.Port }
+        } catch [Net.Sockets.SocketException] {
+            if (!$candidate) { throw }
+        } finally { $listener.Stop() }
+    }
+    throw '本机暂时没有可用端口，请稍后重试。'
+}
 
 function Save-Settings($values) {
     $entries = foreach ($item in $values.GetEnumerator()) { $item.Key + '=' + $item.Value }
     $temp = $settings + '.' + [guid]::NewGuid().ToString('N')
-    [IO.File]::WriteAllLines($temp, [string[]]$entries, $utf8)
-    if ([IO.File]::Exists($settings)) { [IO.File]::Replace($temp, $settings, [System.Management.Automation.Language.NullString]::Value) }
-    else { [IO.File]::Move($temp, $settings) }
+    try {
+        [IO.File]::WriteAllLines($temp, [string[]]$entries, $utf8)
+        if (![IO.File]::Exists($settings)) {
+            [IO.File]::Move($temp, $settings)
+            return
+        }
+        # A Windows reader may hold .env briefly while Compose starts the services.
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                [IO.File]::Replace($temp, $settings, [System.Management.Automation.Language.NullString]::Value)
+                return
+            } catch [IO.IOException] {
+                if ($attempt -ge 24 -or ($_.Exception.HResult -band 0xffff) -notin 32,33) { throw }
+                Start-Sleep -Milliseconds 200
+            }
+        }
+    } finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+    }
 }
 $composeExtra = @()
 function Find-CodexRoot {
@@ -69,33 +102,115 @@ function Start-SessionSync {
         elseif (!($r.collected + $r.updated + $r.unchanged)) { Write-Warning '本轮暂无可入库会话。需要较早的资料时，在「Codex 导入」按会话开始日期补采。' }
     }
     $config.Remove('BRAIN_SYNC_PENDING')
+    $config.Remove('BRAIN_SETUP')
     Save-Settings $config
 }
 function Invoke-Compose {
     & $docker compose --project-name $config.BRAIN_PROJECT --env-file .env -f compose.yaml @composeExtra @args
     if ($LASTEXITCODE -ne 0) { throw 'Docker 操作未完成。请根据上面的提示检查网络、磁盘空间和端口，然后再次双击启动文件。' }
 }
+function Get-OllamaImage([string]$image) {
+    Write-Host '[AI Brain] 正在下载 Ollama 服务镜像'
+    & $docker pull $image
+    if ($LASTEXITCODE -eq 0) { return }
+    if ($image -ne 'ollama/ollama:0.40.19') { throw 'Ollama 下载失败，请检查 Docker 网络。' }
+    # Use only the pinned digest of the same multi-platform image when Docker Hub is unavailable.
+    $mirror = 'docker.m.daocloud.io/ollama/ollama@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4'
+    Write-Host '[AI Brain] Docker Hub 下载失败，正在通过 DaoCloud 按固定摘要获取同一版本'
+    & $docker pull $mirror
+    if ($LASTEXITCODE -ne 0) { throw 'Ollama 镜像下载失败，请检查网络后继续部署。' }
+    & $docker tag $mirror $image
+    if ($LASTEXITCODE -ne 0) { throw '无法设置 Ollama 镜像标签，请检查 Docker。' }
+}
+function Get-DockerCli {
+    $locations = @(
+        (Join-Path $root 'Docker\Desktop'),
+        (Join-Path $env:ProgramFiles 'Docker\Docker'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\DockerDesktop')
+    )
+    foreach ($location in $locations) {
+        $path = Join-Path $location 'resources\bin\docker.exe'
+        if ([IO.File]::Exists($path)) { return $path }
+    }
+    $command = Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+}
+
+function Install-DockerDesktop {
+    $dockerRoot = Join-Path $root 'Docker'
+    [IO.Directory]::CreateDirectory($dockerRoot) | Out-Null
+    $installer = Join-Path $dockerRoot 'Docker Desktop Installer.exe'
+    $url = 'https://desktop.docker.com/win/main/amd64/Docker%20Desktop%20Installer.exe'
+    Write-Host '[AI Brain] 正在获取 Docker Desktop 官方安装程序'
+    if (![IO.File]::Exists($installer) -or (Get-AuthenticodeSignature -LiteralPath $installer).Status -ne 'Valid') {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $client = [Net.WebClient]::new()
+        try { $client.DownloadFile($url, $installer) } finally { $client.Dispose() }
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $installer
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -notmatch '^Docker,? Inc\.?$') {
+        throw '无法验证 Docker 官方数字签名，请检查网络后重新下载。'
+    }
+    Write-Host '[AI Brain] 请完成 Docker 安装窗口中的系统确认'
+    $arguments = 'install --backend=wsl-2 --installation-dir="' + $dockerRoot + '\Desktop" --wsl-default-data-root="' + $dockerRoot + '\WSL"'
+    $wizard = Start-Process -FilePath $installer -ArgumentList $arguments -PassThru -Wait
+    if ($wizard.ExitCode -in 1641,3010) { throw 'Docker 需要重启 Windows。请在重启后运行安装目录中的「启动 AI Brain.bat」。' }
+    if ($wizard.ExitCode -ne 0) { throw "Docker 安装已取消或未完成，返回码 $($wizard.ExitCode)。请检查 WSL 2 与虚拟化设置。" }
+}
+
 function Connect-Docker {
-    $command = Get-Command docker.exe -ErrorAction SilentlyContinue
-    if (-not $command) { throw '请先安装 Docker Desktop，启动后再试。安装地址见使用说明。' }
-    $script:docker = $command.Source
-    try { $os = & $docker info --format '{{.OSType}}' 2>$null } catch { $os = '' }
-    if ($os -ne 'linux') { throw '请先打开 Docker Desktop，等 Linux 容器引擎启动完成后，再双击启动文件。' }
+    Write-Host '[AI Brain] 检查本机 Docker 环境'
+    $script:docker = Get-DockerCli
+    if (!$docker -and $InstallDocker -and !$Stop) {
+        Install-DockerDesktop
+        $script:docker = Get-DockerCli
+    }
+    if (!$docker) { throw '请安装 Docker Desktop 并开启 Linux 容器，然后重新启动。下载地址见使用说明。' }
+    $bin = Split-Path -Parent $docker
+    $env:PATH = $bin + ';' + $env:PATH
+    $context = & $docker context inspect --format '{{.Endpoints.docker.Host}}'
+    if ($LASTEXITCODE -ne 0 -or $context -notlike 'npipe://*' -or ($env:DOCKER_HOST -and $env:DOCKER_HOST -notlike 'npipe://*')) {
+        throw '当前 Docker 未指向本机，请切回本机 Docker Desktop 的 Linux 容器环境。'
+    }
+    for ($i = 0; $i -le 75; $i++) {
+        try { $os = & $docker info --format '{{.OSType}}' 2>$null } catch { $os = '' }
+        if ($os -eq 'linux') { break }
+        if ($os -eq 'windows') { throw '请从 Docker Desktop 菜单切换至 Linux 容器，再继续部署。' }
+        if ($i -eq 0) {
+            $desktop = Join-Path (Split-Path -Parent (Split-Path -Parent $bin)) 'Docker Desktop.exe'
+            if ($Stop -or ![IO.File]::Exists($desktop)) { throw '请启动本机 Docker Desktop 后重试。' }
+            Write-Host '[AI Brain] 等待 Docker 启动，请完成首次使用提示'
+            Start-Process -FilePath $desktop -WindowStyle Hidden
+        }
+        Start-Sleep -Seconds 3
+    }
+    if ($os -ne 'linux') { throw 'Docker 仍未就绪。请打开 Docker Desktop，完成首次使用提示或按系统要求重启后再试。' }
+    Write-Host '[AI Brain] 验证服务配置和安装目录'
     Invoke-Compose config --quiet
 }
 function Install-Companion {
-    Remove-Item Env:BRAIN_DB_PASSWORD -ErrorAction SilentlyContinue
     $tools = Join-Path $PSScriptRoot 'windows-agent'
     $node = Join-Path $tools 'node_modules\node-win-x64\bin\node.exe'
     $marker = Join-Path $tools 'node_modules\.ready'
     $version = (Get-FileHash -LiteralPath (Join-Path $tools 'package-lock.json')).Hash
     if (!(Test-Path -LiteralPath $node) -or !(Test-Path -LiteralPath $marker) -or [IO.File]::ReadAllText($marker) -ne $version) {
-        Write-Host '正在准备 Windows 本机操作工具…'
+        Write-Host '[AI Brain] 正在准备 Windows 本机操作工具'
         $image = (Get-Content -Raw -Encoding UTF8 -LiteralPath 'compose.yaml' | ConvertFrom-Json).services.'ai-brain'.image
         # npm runs under Linux and installs the pinned Windows x64 runtime. No install scripts run.
         & $docker run --rm -w /work --mount "type=bind,source=$tools,target=/work" $image npm ci --force --ignore-scripts --omit=dev --no-bin-links --no-audit --no-fund
         if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $node)) { throw '网页可继续使用。Windows 工具下载失败，请检查 npm 网络后再次启动。' }
         [IO.File]::WriteAllText($marker, $version, $utf8)
+    }
+    if ($FromSetup) {
+        Start-Process -FilePath $node -ArgumentList 'host.mjs' -WorkingDirectory $tools -WindowStyle Hidden
+        for ($i = 0; $i -lt 15; $i++) {
+            try {
+                $agent = Invoke-RestMethod -Uri "$url/api/think/agent/settings" -TimeoutSec 3
+                if ($agent.host.online) { Write-Host 'Windows 本机工具已连接。'; return }
+            } catch { }
+            Start-Sleep -Seconds 1
+        }
+        throw '网页已就绪。Windows 本机工具连接超时，请使用「启动 AI Brain.bat」查看详细提示。'
     }
     Write-Host '使用电脑操作时请保留此窗口。关闭窗口后网页仍可使用。'
     & $node (Join-Path $tools 'host.mjs')
@@ -111,6 +226,8 @@ try {
         $bytes = New-Object byte[] 32
         $random.GetBytes($bytes)
         $random.Dispose()
+        $Port = Find-FreePort $Port
+        $OcrPort = Find-FreePort $OcrPort $Port
         $config = [ordered]@{
             BRAIN_PROJECT = 'ai-brain-' + [guid]::NewGuid().ToString('N').Substring(0,10)
             BRAIN_DB_PASSWORD = [BitConverter]::ToString($bytes).Replace('-','')
@@ -121,7 +238,6 @@ try {
             BRAIN_OCR_PORT = "$OcrPort"
         }
         $config.BRAIN_SETUP = 'pending'
-        $config.BRAIN_ALLOW_ANALYSIS = 'true'
         Save-Settings $config
     }
     $config = [ordered]@{}
@@ -161,7 +277,24 @@ try {
             Save-Settings $config
         }
     }
-    foreach ($key in $config.Keys) { [Environment]::SetEnvironmentVariable($key, $config[$key], 'Process') }
+    if ($Shortcut -and !$Stop) {
+        try {
+            $linkPath = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'AI Brain.lnk'
+            if (![IO.File]::Exists($linkPath)) {
+                $link = (New-Object -ComObject WScript.Shell).CreateShortcut($linkPath)
+                $link.TargetPath = Join-Path $root '启动 AI Brain.bat'
+                $link.WorkingDirectory = $root
+                $link.Save()
+            }
+        } catch { Write-Warning '桌面快捷方式创建失败，仍可通过安装目录中的启动文件打开。' }
+    }
+    # Compose reads the installation's own .env. Do not pass the database password to other programs.
+    foreach ($key in $config.Keys) {
+        if ($key -eq 'AI_INFRA_DATA_DIR' -or $key.StartsWith('BRAIN_')) {
+            [Environment]::SetEnvironmentVariable($key, $null, 'Process')
+        }
+    }
+    $env:BRAIN_OCR_PORT = $config.BRAIN_OCR_PORT
     if ($Stop) {
         Connect-Docker
         Invoke-Compose down
@@ -180,14 +313,16 @@ try {
     Set-SessionMounts
     Connect-Docker
     if ($PrepareOnly) { exit 0 }
-    $images = (Get-Content -Raw -LiteralPath 'compose.yaml' -Encoding UTF8 | ConvertFrom-Json).services.PSObject.Properties.Value
+    $services = (Get-Content -Raw -LiteralPath 'compose.yaml' -Encoding UTF8 | ConvertFrom-Json).services
     $local = @(& $docker image ls --format '{{.Repository}}:{{.Tag}}')
-    if ($images | Where-Object { $_.build -and $_.image -notin $local }) {
-        Write-Host '首次安装需要联网下载并构建服务。请等待构建结束。'
+    if ($services.ollama.image -notin $local) { Get-OllamaImage $services.ollama.image }
+    if ($services.PSObject.Properties.Value | Where-Object { $_.build -and $_.image -notin $local }) {
+        Write-Host '[AI Brain] 正在联网构建服务镜像'
         Invoke-Compose build
     }
-    Write-Host '正在启动服务。首次启动会下载 BGE-M3 向量模型，耗时取决于网络。'
+    Write-Host '[AI Brain] 正在启动服务并准备 BGE-M3 向量模型'
     Invoke-Compose up -d --no-build
+    Write-Host '[AI Brain] 检查数据库、向量模型和分析服务'
     $url = 'http://127.0.0.1:' + $config.BRAIN_PORT
     $ready = $false
     for ($i = 0; $i -lt 90; $i++) {
@@ -199,8 +334,9 @@ try {
     }
     if (!$ready) { throw '服务仍未就绪，请查看 Docker Desktop 中 AI Brain 的日志。' }
     Write-Host "AI Brain 已就绪  $url"
-    try { Start-SessionSync } catch { Write-Warning "首次采集未完成。请检查采集运行记录后重新启动。$($_.Exception.Message)" }
     if (!$NoBrowser) { Start-Process $url }
+    if ($config.BRAIN_SYNC_PENDING) { Write-Host '[AI Brain] 正在配置本机会话采集' }
+    try { Start-SessionSync } catch { Write-Warning "首次采集未完成。请检查采集运行记录后重新启动。$($_.Exception.Message)" }
     Install-Companion
 } catch {
     Write-Host $_.Exception.Message -ForegroundColor Red

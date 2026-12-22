@@ -1,7 +1,10 @@
 # Package only the files required to build and run a fresh Windows installation.
 # Run with PowerShell 7 on the development machine.
 #requires -Version 7.0
-param([string]$Destination = (Join-Path $PSScriptRoot '..\..\_管理\分享包'))
+param(
+    [string]$Destination = (Join-Path $PSScriptRoot '..\..\_管理\分享包'),
+    [switch]$Installer
+)
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $destinationPath = [IO.Path]::GetFullPath($Destination)
@@ -108,6 +111,9 @@ try {
     )
     $brain.environment.DATABASE_URL = 'postgres://ai_infra:${BRAIN_DB_PASSWORD:?Missing local password}@database:5432/ai_infra'
     $services.database.environment.POSTGRES_PASSWORD = '${BRAIN_DB_PASSWORD:?Missing local password}'
+    foreach ($service in $brain,$services.'cognition-agent') {
+        $service.environment.COGNITION_MODEL_BASE_URL = ''
+    }
     foreach ($service in $brain,$services.'analysis-agent') {
         $service.environment.ANALYSIS_MODEL_BASE_URL = ''
         $service.environment.ANALYSIS_ALLOW_CONTENT_EGRESS = '${BRAIN_ALLOW_ANALYSIS:-true}'
@@ -120,8 +126,11 @@ try {
     }
     Write-BundleText "$app/launch.ps1" ([IO.File]::ReadAllText("$PSScriptRoot/share/launch.ps1")) $true
     Write-BundleText "$bundle/使用说明.txt" ([IO.File]::ReadAllText("$PSScriptRoot/share/使用说明.txt") -replace '\r?\n',"`r`n") $true
-    $forbidden = 'C:[/\\]+Users[/\\]+(?![/\\]|\[\^ \]\+)|[A-Z]:[/\\]+(?!Program Files)[^\r\n]*[/\\]+_管理[/\\]|\bsk-[\w-]{22,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|postgres://[^:]+:[a-zA-Z0-9_-]{8,}@'
+    $forbidden = 'C:[/\\]+Users[/\\]+(?![/\\]|\[\^ \]\+)|[A-Z]:[/\\]+(?!Program Files)[^\r\n]*[/\\]+_管理[/\\]|\b(?:sk-|github_pat_|gh[pousr]_)[\w-]{22,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|postgres://[\w.-]+:[a-zA-Z0-9_-]{8,}@'
     foreach ($file in Get-ChildItem -LiteralPath $bundle -Recurse -Force -File) {
+        if ($file.Name -match '^(\.env(\..*)?|.*_api_key|.*\.key|providers\.json|think-settings\.json)$') {
+            throw "安装包中出现了本地配置文件 $($file.Name)"
+        }
         if ($file.Extension -notin '.jpg','.png','.gz' -and [IO.File]::ReadAllText($file.FullName) -match $forbidden) {
             throw "分享包检测到本机配置或敏感内容，请检查 $($file.Name)"
         }
@@ -129,7 +138,20 @@ try {
     [IO.Directory]::CreateDirectory($destinationPath) | Out-Null
     $archive = Join-Path $destinationPath "AI-Brain-Windows-x64-$stamp.zip"
     [IO.Compression.ZipFile]::CreateFromDirectory($bundle, "$stage/bundle.zip", 'Optimal', $true, [Text.Encoding]::UTF8)
-    [IO.File]::Move("$stage/bundle.zip", $archive)
+    if ($Installer) {
+        $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+        $setup = Join-Path $stage 'AI-Brain-Setup-x64.exe'
+        & $compiler /nologo /target:winexe /platform:x64 /optimize+ /debug- /codepage:65001 /utf8output /warnaserror `
+            /reference:System.IO.Compression.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
+            "/win32icon:$PSScriptRoot\installer\tree.ico" `
+            "/win32manifest:$PSScriptRoot\installer\setup.manifest" "/resource:$stage\bundle.zip,AIBrain.zip" `
+            "/out:$setup" "$PSScriptRoot\installer\Setup.cs"
+        if ($LASTEXITCODE -ne 0) { throw 'Windows 安装程序编译失败。' }
+        $archive = Join-Path $destinationPath 'AI-Brain-Setup-x64.exe'
+        [IO.File]::Move($setup, $archive, $true)
+    } else {
+        [IO.File]::Move("$stage/bundle.zip", $archive)
+    }
     Get-Item -LiteralPath $archive | Select-Object FullName,Length
 } finally {
     $root = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())

@@ -26,6 +26,7 @@ object_store/
 *.sqlite*
 *.dump
 *.zip
+AI-Brain-Setup-x64.exe
 
 # Dependencies and build caches
 node_modules/

@@ -2,6 +2,16 @@
 
 AI Brain 是一套本机运行的 AI 工作台。它把 Codex 会话、项目文件和手动上传的资料汇集到信息库，提取可搜索的正文，再通过分析、复盘和人工审核沉淀到工具库、知识库和认知库。
 
+## Windows 快速安装
+
+**[下载 AI Brain 安装程序 · Windows x64](https://github.com/pengbo2026/AI-Brain/releases/latest/download/AI-Brain-Setup-x64.exe)**　[查看版本说明和文件校验值](https://github.com/pengbo2026/AI-Brain/releases/latest)
+
+1. 双击安装程序，点击「浏览」选择文件夹，核对「将安装到」显示的完整路径。程序会在选定位置新建 `AI-Brain` 文件夹。
+2. 选择是否接入这台电脑的 Codex 会话，点击「开始安装」。首次部署需要联网。若缺少 Docker Desktop，向导可下载并打开官方安装程序。按 Windows 和 Docker 提示完成必要的确认。
+3. 服务就绪后会自动打开网页。在左下角「设置」里为需要的功能配置自己的模型接口和 API Key。以后双击安装目录中的 `启动 AI Brain.bat` 即可。
+
+每次新安装会生成独立的数据库密码。原件、数据库和模型缓存保存在安装目录的 `data` 下。已有 Docker 的镜像存储位置沿用 Docker Desktop 设置。
+
 ## 能用它做什么
 
 - **AI 智库** 支持项目和独立对话、文件附件、模型切换、资料查询与编辑。搭配 Windows 执行器，还可以按授权使用本机工具、技能和 MCP 服务。
