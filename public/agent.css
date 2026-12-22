@@ -1,0 +1,47 @@
+#providerMcp { margin-top:24px; border:0; padding:0 0 28px; }
+#agentHost,#agentFeedback,#agentServers>p,#taskFeedback,.agent-tasks p {font:13px/1.65 var(--ui-font);overflow-wrap:anywhere;color:var(--ps-muted,#52695d)}
+#agentHost.online { color:#235a44; }
+#agentRights { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px 18px; padding:5px 0 22px; border-bottom:1px solid #2e594522; margin-bottom:22px; }
+.agent-rights-section,.agent-elevation { min-width:0; padding:14px 15px 12px; border-top:1px solid #2e594522; background:#f2f6ef55; }
+.agent-elevation { margin:14px 0 20px; }
+.agent-elevation h4 { margin:0 0 3px; color:#294d3d; font:700 13px/1.5 var(--ui-font); }
+.agent-elevation p { margin:0 0 10px; color:#68776b; font:12px/1.5 var(--ui-font); }
+.agent-elevation .agent-button:disabled { cursor:default; opacity:.58; transform:none; }
+.agent-rights-section h4 { margin:0 0 3px; color:#294d3d; font:700 13px/1.5 var(--ui-font); }
+.agent-rights-section>p { margin:0 0 10px; color:#68776b; font:12px/1.5 var(--ui-font); }
+.agent-rights-section .agent-check { display:grid; grid-template-columns:17px minmax(0,1fr); cursor:pointer; align-items:start; gap:9px; min-width:0; padding:8px 0; border-top:1px solid #2e594216; }
+.agent-check { font:550 13px/1.5 var(--ui-font); }
+.agent-check input { flex:none; width:17px; height:17px; min-height:0; margin:2px 0 0; accent-color:#27624b; appearance:auto; }
+.agent-check-copy { display:grid; gap:2px; min-width:0; }
+.agent-check-copy strong { color:#294439; font:650 12px/1.45 var(--ui-font); }
+.agent-check-copy small { color:#6a776e; font:12px/1.45 var(--ui-font); }
+#thinkDialog .agent-check {padding:12px 0;border-bottom:1px solid #324b321f}
+#thinkComputer[aria-pressed=false] span { visibility:hidden; }
+#thinkExtras { width:210px; }
+#agentEditor,.agent-form {display:grid;gap:12px; margin:14px 0;}
+#agentEditor {grid-template-columns:1fr 1fr;}
+#agentEditor footer {grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px}
+.agent-form { grid-template-columns:1fr auto; }
+.agent-form :is(textarea,small,button){grid-column:1/-1;}
+.agent-form :is(textarea,input,select),#agentEditor textarea {width:100%;min-width:0;font:14px/1.55 var(--ui-font);background:#fff9;color:#214637;border:1px solid #15382533;border-radius:10px;padding:8px 10px;box-sizing:border-box;resize:vertical}
+.agent-button {cursor:pointer;font:600 13px/1.5 var(--ui-font);border:0;border-radius:10px;background:#26543e12;color:#1a5439;padding:7px 12px;transition:transform .18s,background .2s}
+.agent-button.primary {background:#1c523e;color:white;padding:10px;}
+.agent-button:hover {transform:translateY(-1px);filter:brightness(1.12)}
+.agent-button:active {transform:scale(.96)}
+.agent-tasks section {padding:16px 0;border-top:1px solid #143a2826;overflow-wrap:anywhere;}
+.agent-tasks section strong {display:block;font-size:14px;margin:6px 0 9px;white-space:pre-wrap}
+.agent-tasks pre {white-space:pre-wrap;max-height:180px;overflow:auto;font-size:12px;}
+.agent-tasks section div {display:flex;flex-wrap:wrap;gap:6px;}
+.agent-tasks small,.agent-form small {color:#586b60;line-height:1.6;}
+.agent-plan {padding:0;list-style:none;margin:12px 0;font:13px/1.85 var(--ui-font);color:#667269;}
+.agent-plan li::before {content:'○';display:inline-block;width:22px;}
+.agent-plan li[data-phase=done]::before{content:'✓';color:#2a7153}
+.agent-plan li[data-phase=now]{font-weight:700;color:#915428}
+.agent-plan li[data-phase=now]::before{content:'◉'}
+#thinkDialog:has(.agent-form) {width:min(520px,calc(100vw - 32px));}
+@media(max-width:620px){#agentEditor{grid-template-columns:1fr}#agentRights{grid-template-columns:1fr}.agent-form{grid-template-columns:1fr}#agentServers .ps-row{flex-wrap:wrap}}
+#panel-think .think-approval {border:1px solid #fdfdfcab;box-shadow:0 5px 22px #2546320c;backdrop-filter:blur(18px);border-radius:14px;background:#fffff86b;padding:14px 16px;line-height:1.6}
+#panel-think .think-approval p {margin:5px 0; overflow-wrap:anywhere;}
+#panel-think .think-approval small {display:block;line-height:1.65;color:#465e51}
+#panel-think .think-approval pre {max-height:28dvh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;scrollbar-width:none}
+#panel-think .think-approval button {margin-top:12px;}

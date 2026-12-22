@@ -1,0 +1,10 @@
+{
+  "name": "ai-brain-cognition-agent",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
+    "ajv": "^8.17.1"
+  }
+}

@@ -1,0 +1,255 @@
+services:
+  ollama:
+    image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    container_name: ai-infra-ollama
+    restart: unless-stopped
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_MODELS: /root/.ollama
+      OLLAMA_KEEP_ALIVE: 24h
+    volumes:
+      - type: bind
+        source: ${AI_INFRA_DATA_DIR}/_管理/ollama_models
+        target: /root/.ollama
+    expose:
+      - "11434"
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  ollama-model-init:
+    image: ai-infra-brain:0.1
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai-infra-ollama-model-init
+    restart: "no"
+    entrypoint: ["node", "scripts/ensure-embedding-model.mjs"]
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-bge-m3}
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  file-parser:
+    image: ai-infra-file-parser:0.1
+    build:
+      context: ./file_parser
+      dockerfile: Dockerfile
+    container_name: ai-infra-file-parser
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4174:4174"
+    environment:
+      PARSER_MAX_FILE_BYTES: 209715200
+      PARSER_MAX_TEXT_CHARACTERS: 500000
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4174/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  image-ocr:
+    image: ai-infra-image-ocr:0.1
+    build:
+      context: ./image_ocr
+      dockerfile: Dockerfile
+    container_name: ai-infra-image-ocr
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4175:4175"
+    environment:
+      OCR_MAX_FILE_BYTES: 209715200
+      OCR_MAX_PAGES: 300
+      OCR_MAX_TEXT_CHARACTERS: 500000
+      OCR_MODEL_DIRECTORY: /models/rapidocr
+      HOME: /models
+      PADDLE_PDX_CACHE_HOME: /models/.paddlex
+      HF_HOME: /models/huggingface
+    volumes:
+      - ${AI_INFRA_DATA_DIR}/_管理/ocr_models:/models
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4175/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  media-transcriber:
+    image: ai-infra-media-transcriber:0.1
+    build:
+      context: ./media_transcriber
+      dockerfile: Dockerfile
+    container_name: ai-infra-media-transcriber
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4176:4176"
+    environment:
+      TRANSCRIBER_MAX_FILE_BYTES: 209715200
+      TRANSCRIBER_MAX_DURATION_SECONDS: 14400
+      TRANSCRIBER_MODEL: small
+      TRANSCRIBER_DEVICE: cpu
+      TRANSCRIBER_COMPUTE_TYPE: int8
+      HF_HOME: /models/huggingface
+      HF_ENDPOINT: https://hf-mirror.com
+    volumes:
+      - ${AI_INFRA_DATA_DIR}/_管理/asr_models:/models
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4176/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  analysis-agent:
+    image: ai-infra-analysis-agent:0.1
+    build:
+      context: ./analysis_agent
+      dockerfile: Dockerfile
+    container_name: ai-infra-analysis-agent
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4177:4177"
+    environment:
+      ANALYSIS_AGENT_PORT: 4177
+      ANALYSIS_MODEL: ${ANALYSIS_MODEL:-gpt-6.1-terra}
+      ANALYSIS_REASONING_EFFORT: ${ANALYSIS_REASONING_EFFORT:-minimal}
+      ANALYSIS_MAX_OUTPUT_TOKENS: ${ANALYSIS_MAX_OUTPUT_TOKENS:-2800}
+      ANALYSIS_MODEL_BASE_URL: ${ANALYSIS_MODEL_BASE_URL:-}
+      ANALYSIS_ALLOWED_PROVIDER_HOST: ${ANALYSIS_ALLOWED_PROVIDER_HOST:-}
+      ANALYSIS_API_KEY_FILE: /run/secrets/analysis_api_key
+      ANALYSIS_API_TIMEOUT_SECONDS: 180
+      ANALYSIS_ALLOW_CONTENT_EGRESS: ${ANALYSIS_ALLOW_CONTENT_EGRESS:-false}
+    volumes:
+      - ${AI_INFRA_DATA_DIR}/_管理/agent_secrets/analysis_api_key:/run/secrets/analysis_api_key:ro
+      - ${AI_INFRA_DATA_DIR}/_管理/agent_secrets/providers/analysis:/run/model-providers:ro
+    group_add: ["1000"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4177/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  cognition-agent:
+    image: ai-infra-cognition-agent:0.1
+    build: ./cognition_agent
+    container_name: ai-infra-cognition-agent
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4178:4178"
+    environment:
+      COGNITION_MODEL: ${COGNITION_MODEL:-gpt-6.1-sol}
+      COGNITION_MODEL_BASE_URL: ${COGNITION_MODEL_BASE_URL:-}
+    volumes:
+      - ${AI_INFRA_DATA_DIR}/_管理/agent_secrets/cognition_api_key:/run/secrets/cognition_api_key:ro
+      - ${AI_INFRA_DATA_DIR}/_管理/agent_secrets/providers/cognition:/run/model-providers:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD","node","-e","fetch('http://127.0.0.1:4178/health').then(r=>r.json()).then(j=>process.exit(j.ready?0:1))"]
+      interval: 15s
+      timeout: 4s
+      retries: 3
+
+  database:
+    image: ai-infra-postgres-pgvector:17
+    build:
+      context: .
+      dockerfile: database/Dockerfile
+    container_name: ai-infra-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:54329:5432"
+    environment:
+      POSTGRES_DB: ai_infra
+      POSTGRES_USER: ai_infra
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Add POSTGRES_PASSWORD to the local .env file}
+    volumes:
+      - ${AI_INFRA_DATA_DIR}/_管理/postgres_data:/var/lib/postgresql/data
+      - ./database/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ai_infra -d ai_infra"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  ai-brain:
+    image: ai-infra-brain:0.1
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai-infra-brain
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:4173:4173"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 4173
+      AI_INFRA_DATA_ROOT: /data
+      CODEX_HOME: /codex
+      AI_BRAIN_CODEX_WORKSPACES: /data|/workspaces/motionharness|/workspaces/video
+      DATABASE_URL: ${DATABASE_URL}
+      OLLAMA_BASE_URL: http://ollama:11434
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-bge-m3}
+      FILE_PARSER_BASE_URL: http://file-parser:4174
+      IMAGE_OCR_BASE_URL: http://image-ocr:4175
+      MEDIA_TRANSCRIBER_BASE_URL: http://media-transcriber:4176
+      ANALYSIS_AGENT_BASE_URL: http://analysis-agent:4177
+      COGNITION_AGENT_BASE_URL: http://cognition-agent:4178
+      COGNITION_MODEL: ${COGNITION_MODEL:-gpt-6.1-sol}
+      COGNITION_MODEL_BASE_URL: ${COGNITION_MODEL_BASE_URL:-}
+      ANALYSIS_MODEL_BASE_URL: ${ANALYSIS_MODEL_BASE_URL:-}
+      ANALYSIS_MODEL: ${ANALYSIS_MODEL:-gpt-6.1-terra}
+      ANALYSIS_ALLOW_CONTENT_EGRESS: ${ANALYSIS_ALLOW_CONTENT_EGRESS:-false}
+    volumes:
+      - type: bind
+        source: ${AI_INFRA_DATA_DIR}
+        target: /data
+      - type: bind
+        source: ${CODEX_HOME}
+        target: /codex
+        read_only: true
+      - type: bind
+        source: ${MOTIONHARNESS_WORKSPACE_DIR}
+        target: /workspaces/motionharness
+        read_only: true
+      - type: bind
+        source: ${VIDEO_WORKSPACE_DIR}
+        target: /workspaces/video
+        read_only: true
+    depends_on:
+      database:
+        condition: service_healthy
+      ollama-model-init:
+        condition: service_completed_successfully
+      file-parser:
+        condition: service_healthy
+      image-ocr:
+        condition: service_healthy
+      media-transcriber:
+        condition: service_healthy
+      analysis-agent:
+        condition: service_healthy
+      cognition-agent:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4173/api/health').then(r=>r.json()).then(j=>process.exit(j.database==='ready'&&j.embedding.status==='ready'&&j.analysis_agent.status==='ready'?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 8s
+      retries: 8
+      start_period: 40s

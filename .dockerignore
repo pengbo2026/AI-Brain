@@ -1,0 +1,12 @@
+**/node_modules/
+.env
+.env.*
+!.env.example
+.git/
+_管理/
+01_信息库/
+02_知识库/
+03_工具库/
+04_认知库/
+coverage/
+*.log

@@ -1,0 +1,35 @@
+# Local configuration and provider credentials
+.env
+.env.*
+!.env.example
+*.key
+*.p12
+*.pfx
+*.pem
+agent_secrets/
+analysis_api_key
+cognition_api_key
+
+# Runtime data, source material, logs and generated packages
+_管理/
+01_信息库/
+02_知识库/
+03_工具库/
+04_认知库/
+智库工作区/
+项目材料/
+/data/
+postgres_data/
+object_store/
+*.jsonl
+*.log
+*.sqlite*
+*.dump
+*.zip
+
+# Dependencies and build caches
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+coverage/
