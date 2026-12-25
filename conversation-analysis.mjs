@@ -52,6 +52,66 @@ export function analysisChunksForConversation(record, startOffset = 0) {
   return packConversationTurns(record, conversationTurnRanges(record), startOffset, 12_000, 4);
 }
 
+
+export function conversationMessageChunks(record, selections, maximumChunks = 12) {
+  const fullText = record?.extracted_text || '';
+  const requested = new Map();
+  for (const selection of selections || []) {
+    const turnNumber = Number(selection.turn_number);
+    const roles = Array.isArray(selection.roles) ? selection.roles : [selection.role];
+    if (!Number.isInteger(turnNumber)) continue;
+    const allowedRoles = requested.get(turnNumber) || new Set();
+    for (const role of roles) if (role === 'user' || role === 'assistant') allowedRoles.add(role);
+    requested.set(turnNumber, allowedRoles);
+  }
+
+  const chunks = [];
+  for (const turn of conversationTurnRanges(record)) {
+    const roles = requested.get(turn.turn_number);
+    if (!roles?.size) continue;
+    const section = fullText.slice(turn.start, turn.end);
+    const header = /^(?:第\s+\d+\s+轮\n)?用户\n/.exec(section);
+    const separator = /\nCodex\n/.exec(section.slice(header?.[0].length || 0));
+    if (!header || !separator) continue;
+    const userStart = turn.start + header[0].length;
+    const separatorStart = turn.start + header[0].length + separator.index;
+    const answerStart = separatorStart + separator[0].length;
+    const spans = [
+      { role: 'user', start: userStart, end: separatorStart },
+      { role: 'assistant', start: answerStart, end: turn.end },
+    ].filter((span) => roles.has(span.role));
+
+    for (const span of spans) {
+      let start = span.start;
+      let end = span.end;
+      while (start < end && /\s/.test(fullText[start])) start += 1;
+      while (end > start && /\s/.test(fullText[end - 1])) end -= 1;
+      while (start < end) {
+        if (chunks.length >= maximumChunks) {
+          throw Object.assign(new Error('选择内容超过 ' + maximumChunks + ' 个分析片段，请减少勾选内容后重试。'), { status: 400 });
+        }
+        let nextEnd = Math.min(start + 3_000, end);
+        if (nextEnd < end) {
+          const newline = fullText.lastIndexOf('\n', nextEnd);
+          if (newline > start + 1_650) nextEnd = newline;
+        }
+        if (nextEnd <= start) nextEnd = Math.min(start + 3_000, end);
+        const chunk = {
+          chunk_id: chunkIdFor(record, start, nextEnd, 'selected-' + turn.turn_number + '-' + span.role),
+          source_locator: 'character_range:' + start + '-' + nextEnd,
+          turn_number: turn.turn_number,
+          role: span.role,
+          text: fullText.slice(start, nextEnd),
+        };
+        if (chunk.text.trim()) chunks.push(chunk);
+        start = nextEnd;
+      }
+    }
+  }
+  if (!chunks.length) throw Object.assign(new Error('所选问答内容为空，无法送入分析。'), { status: 400 });
+  return chunks;
+}
+
 function packConversationTurns(record, turns, startOffset, maximumChunkCharacters, maximumChunksPerBatch) {
   const fullText = record?.extracted_text || '';
   const segmentStart = Math.max(0, Number(startOffset) || 0);

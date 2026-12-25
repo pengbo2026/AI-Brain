@@ -296,6 +296,8 @@ try {
         }
     }
     $env:BRAIN_OCR_PORT = $config.BRAIN_OCR_PORT
+    $installPath = $root.Replace('\','/')
+    $env:BRAIN_WORKSPACE_MAP = "$installPath/项目材料=>/projects|$installPath/data/智库工作区=>/data/智库工作区"
     if ($Stop) {
         Connect-Docker
         Invoke-Compose down

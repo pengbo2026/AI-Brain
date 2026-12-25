@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, readdir, mkdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { availablePort } from '../test-support/available-port.mjs';
 import { join } from 'node:path';
+import { zstdCompress } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -13,7 +15,7 @@ test('manual date-range collection imports and updates Codex sessions', async (c
   const dataRoot = await mkdtemp(join(tmpdir(), 'ai-brain-codex-sync-'));
   const codexHome = await mkdtemp(join(tmpdir(), 'codex-sync-source-'));
   const sessionPath = join(codexHome, 'sessions', '2026', '12', '01', 'rollout-sample.jsonl');
-  const port = 61000 + Math.floor(Math.random() * 1000);
+  const port = await availablePort();
   await mkdir(join(codexHome, 'sessions', '2026', '12', '01'), { recursive: true });
   const sessionRecords = [
     { type: 'session_meta', payload: { session_id: 'session-sync-test', timestamp: '2026-12-01T08:00:00Z', cwd: 'D:\\sample-project' } },
@@ -64,6 +66,8 @@ test('manual date-range collection imports and updates Codex sessions', async (c
   const records = await recordsResponse.json();
   assert.equal(records.total, 1);
   assert.match(records.items[0].preview, /测试自动采集资料入库/);
+  assert.equal(records.items[0].source.analysis_eligibility, 'manual_only');
+  assert.match(records.items[0].source.analysis_screening.reason, /未检测到明确认可/);
   const original = await fetch(`${baseUrl}/api/items/${records.items[0].data_id}/original`);
   assert.equal(original.status, 200);
   assert.match(await original.text(), /session-sync-test/);
@@ -75,6 +79,17 @@ test('manual date-range collection imports and updates Codex sessions', async (c
   });
   assert.equal((await unchangedResponse.json()).result.unchanged, 1);
 
+  // A missing local record must be eligible again even when the persistent
+  // collection-state file still contains its previous hash.
+  await rm(join(dataRoot, '_管理', 'import_records', `${records.items[0].data_id}.json`));
+  const reimportResponse = await fetch(`${baseUrl}/api/codex-sync/run`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ start_date: '2026-12-01', end_date: '2026-12-01' }),
+  });
+  const reimport = (await reimportResponse.json()).result;
+  assert.equal(reimport.collected, 1, JSON.stringify(reimport));
+  assert.equal(reimport.unchanged, 0, JSON.stringify(reimport));
   sessionRecords.push({ type: 'response_item', timestamp: '2026-12-01T08:03:00Z', ordinal: 3, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '追加一条新的用户消息。' }] } });
   sessionRecords.push({ type: 'response_item', timestamp: '2026-12-01T08:04:00Z', ordinal: 4, payload: { type: 'message', role: 'assistant', phase: 'final_answer', status: 'completed', content: [{ type: 'output_text', text: '已保存这条新消息的答复。' }] } });
   await writeFile(sessionPath, `${sessionRecords.map((record) => JSON.stringify(record)).join('\n')}\n`);
@@ -116,7 +131,7 @@ test('manual date-range collection imports and updates Codex sessions', async (c
 test('date-range collection rejects invalid and reversed dates', async (context) => {
   const dataRoot = await mkdtemp(join(tmpdir(), 'ai-brain-codex-date-'));
   const codexHome = await mkdtemp(join(tmpdir(), 'codex-date-source-'));
-  const port = 62000 + Math.floor(Math.random() * 1000);
+  const port = await availablePort();
   const processHandle = spawn(process.execPath, [join(appDirectory, 'server.mjs')], {
     cwd: appDirectory,
     env: { ...process.env, AI_INFRA_DATA_ROOT: dataRoot, CODEX_HOME: codexHome, PORT: String(port), DATABASE_URL: '' },
@@ -157,7 +172,7 @@ test('Codex collection discovers session outputs inside approved workspaces', as
   const existingProjectPath = join(workspace, 'existing-project-spec.md');
   const toolConfigPath = join(workspace, '.codex', 'config.toml');
   const skillPath = join(workspace, '.codex', 'skills', 'demo', 'SKILL.md');
-  const port = 63000 + Math.floor(Math.random() * 500);
+  const port = await availablePort();
   const now = Date.now();
   const sessionStart = new Date(now - 8 * 60 * 1000).toISOString();
   const sessionLastActivity = new Date(now - 7 * 60 * 1000).toISOString();
@@ -248,3 +263,70 @@ test('Codex collection discovers session outputs inside approved workspaces', as
   assert.equal(afterBaseline.filter((record) => record.source.source_object_type === 'codex_project_file').length, 1);
 });
 
+test('Codex collection imports compressed sessions by last activity time', async (context) => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'ai-brain-codex-zstd-'));
+  const codexHome = await mkdtemp(join(tmpdir(), 'codex-zstd-source-'));
+  const sessionPath = join(codexHome, 'archived_sessions', 'compressed-session.jsonl.zst');
+  const port = await availablePort();
+  await mkdir(join(codexHome, 'archived_sessions'), { recursive: true });
+  const now = new Date();
+  const sessionRecords = [
+    { type: 'session_meta', payload: { session_id: 'compressed-session', timestamp: new Date(now.getTime() - 10 * 60 * 1000).toISOString(), cwd: 'D:\\sample-project' } },
+    { type: 'response_item', timestamp: new Date(now.getTime() - 9 * 60 * 1000).toISOString(), ordinal: 1, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '压缩会话采集测试。' }] } },
+    { type: 'response_item', timestamp: new Date(now.getTime() - 8 * 60 * 1000).toISOString(), ordinal: 2, payload: { type: 'message', role: 'assistant', phase: 'final_answer', status: 'completed', content: [{ type: 'output_text', text: '压缩会话已被发现。' }] } },
+  ];
+  const source = Buffer.from(sessionRecords.map((record) => JSON.stringify(record)).join('\n') + '\n');
+  const compressed = await new Promise((resolve, reject) => zstdCompress(source, (error, output) => error ? reject(error) : resolve(output)));
+  await writeFile(sessionPath, compressed);
+  const oldTime = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+  await utimes(sessionPath, oldTime, oldTime);
+
+  const processHandle = spawn(process.execPath, [join(appDirectory, 'server.mjs')], {
+    cwd: appDirectory,
+    env: { ...process.env, AI_INFRA_DATA_ROOT: dataRoot, CODEX_HOME: codexHome, PORT: String(port), DATABASE_URL: '' },
+    stdio: 'ignore',
+  });
+  context.after(async () => {
+    processHandle.kill();
+    await rm(dataRoot, { recursive: true, force: true });
+    await rm(codexHome, { recursive: true, force: true });
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    try {
+      const response = await fetch(`${baseUrl}/api/codex-sync/status`);
+      if (response.ok) ready = true;
+      break;
+    } catch {
+      await delay(50);
+    }
+  }
+  assert.equal(ready, true, 'local service starts');
+  const current = new Date();
+  const dateValue = `${current.getFullYear()}-${String(current.getMonth() + 1).padStart(2, '0')}-${String(current.getDate()).padStart(2, '0')}`;
+  const response = await fetch(`${baseUrl}/api/codex-sync/run`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ start_date: dateValue, end_date: dateValue }),
+  });
+  assert.equal(response.status, 200, await response.clone().text());
+  const result = (await response.json()).result;
+  assert.equal(result.compressed_found, 1);
+  assert.equal(result.date_range_matched, 1);
+  assert.equal(result.collected, 1, JSON.stringify(result));
+  const dataId = result.item_results.find((item) => item.status === 'collected').data_id;
+  const detail = await fetch(`${baseUrl}/api/items/detail?data_id=${dataId}&session_view=1`).then((itemResponse) => itemResponse.json());
+  assert.equal(detail.items[0].session.turns.length, 1);
+  assert.match(detail.items[0].session.turns[0].user, /压缩会话采集测试/);
+
+  const repeatedResponse = await fetch(`${baseUrl}/api/codex-sync/run`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ start_date: dateValue, end_date: dateValue }),
+  });
+  const repeated = (await repeatedResponse.json()).result;
+  assert.equal(repeated.collected, 0);
+  assert.equal(repeated.unchanged, 1);
+});

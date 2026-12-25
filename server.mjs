@@ -10,12 +10,12 @@ import {
   reviewCognition,
   runCognitionExtraction,
 } from './cognition-workflow.mjs';
-import { createReadStream } from 'node:fs';
+import { existsSync, createReadStream } from 'node:fs';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { createOperationLog, updateOperationLog, finishOperationLog, OPERATION_TYPE_LABELS, filterAndPageOperationLogs, compactOperationResult } from './operation-log.mjs';
 import { fileParserSupports, getFileParserStatus, getMediaProcessingStatus, mediaProcessingSupports, parseDocumentFile, runImageOCR, transcribeMedia } from './file-parser-client.mjs';
-import { basename, dirname, extname, join, normalize, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, normalize, resolve, sep, win32 as win32Path } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
@@ -30,10 +30,14 @@ import {
   listDatabaseRecords,
   listLibraryEntries,
   libraryGraph,
+  listLibraryRelationSources,
+  createLibraryRelation,
+  updateLibraryRelation,
   editLibraryEntry,
   mediaQueueEntries,
   ensureDeletionSchema,
   ensureAssociationSchema,
+  ensureStructuredRelationsSchema,
   pool,
   listAnalysisRecords,
   listPendingAnalysisDataIds,
@@ -42,6 +46,7 @@ import {
   pingDatabase,
   reviewAnalysisProposal,
   saveCodexSessionToDatabase,
+  getCodexRecordLibraryState,
   saveInformationEdit,
   saveRecordToDatabase,
   searchDatabaseSemantically,
@@ -54,9 +59,10 @@ import {
 import { getEmbeddingStatus } from './embedding.mjs';
 import { listRecaps, runRecap, queueRecapCandidates } from './recap-workflow.mjs';
 import { analyzeTextRecord, getAnalysisAgentStatus, runAnalysisAgentSyntheticSelfTest } from './analysis-agent-client.mjs';
-import { extractQuestionTitle, listCodexSessionFiles, parseCodexSession } from './codex-session.mjs';
+import { decompressCodexSessionBytes, extractQuestionTitle, listCodexSessionFiles, mergeCodexSessions, parseCodexSession } from './codex-session.mjs';
 import { sessionDetail, sessionSummary } from './session-view.mjs';
-import { analysisChunksForConversation, conversationTurnRanges, createConversationSummaryInput } from './conversation-analysis.mjs';
+import { analysisChunksForConversation, conversationMessageChunks, conversationTurnRanges, createConversationSummaryInput } from './conversation-analysis.mjs';
+import { codexAnalysisScreeningVersion, screenCodexArtifact, screenCodexConversation, screenStoredCodexConversation } from './codex-analysis-screen.mjs';
 import { codexObjectTypeForFile, listCodexToolConfigFiles, listWorkspaceFiles, redactSensitiveText } from './codex-file-sources.mjs';
 
 const appDirectory = fileURLToPath(new URL('.', import.meta.url));
@@ -76,8 +82,8 @@ const analysisApiKeyPath = join(managementDirectory, 'agent_secrets', 'analysis_
 const port = Number(process.env.PORT || 4173);
 const maximumUploadBytes = 200 * 1024 * 1024;
 const objectStorageThresholdBytes = 50 * 1024 * 1024;
-const maximumCodexSessionBytes = 100 * 1024 * 1024;
-const codexSessionParserVersion = 2;
+const maximumCodexSessionBytes = 512 * 1024 * 1024;
+const codexSessionParserVersion = 3;
 const codexSessionTitleVersion = 3;
 const textExtractionVersion = 4;
 const mediaProcessingVersion = 2;
@@ -87,6 +93,7 @@ const analysisContractFailureMessages = new Set([
 ]);
 const analysisInputVersion = '0.2.1';
 const analysisBatchVersion = `${analysisInputVersion}-turn-batch`;
+const selectedConversationAnalysisVersion = 'conversation-selection-v1';
 const codexPollIntervalMs = 60 * 1000;
 const codexQuietPeriodMs = 2 * 60 * 1000;
 const maximumWorkspaceFileBytes = 200 * 1024 * 1024;
@@ -95,6 +102,52 @@ const workspaceCollectionGraceMs = 10 * 60 * 1000;
 const approvedWorkspaceRoots = process.env.AI_BRAIN_CODEX_WORKSPACES
   ? process.env.AI_BRAIN_CODEX_WORKSPACES.split('|').filter(Boolean)
   : [dataRoot];
+const workspacePathBindings = [
+  [process.env.AI_INFRA_DATA_DIR, dataRoot],
+  [process.env.MOTIONHARNESS_WORKSPACE_DIR, '/workspaces/motionharness'],
+  [process.env.VIDEO_WORKSPACE_DIR, '/workspaces/video'],
+  [process.env.Y_PLAN_WORKSPACE_DIR, '/workspaces/yplan'],
+  ...(process.env.AI_BRAIN_CODEX_WORKSPACE_MAP || '')
+    .split('|')
+    .map((entry) => entry.split('=>'))
+    .filter(([host, runtime]) => host && runtime)
+    .map(([host, runtime]) => [host, runtime]),
+].filter(([host, runtime]) => host && runtime && (process.platform === 'win32' || existsSync(runtime)));
+
+function normalizedWindowsPath(value) {
+  return win32Path.normalize(String(value || '').replace(/\//g, '\\')).replace(/[\\]+$/, '').toLowerCase();
+}
+
+function mapCodexPathToRuntime(pathValue, basePath = '') {
+  const value = String(pathValue || '').trim();
+  if (!value) return '';
+  const isWindowsAbsolute = /^[a-z]:[\\/]/i.test(value) || win32Path.isAbsolute(value);
+  if (isWindowsAbsolute) {
+    const normalizedValue = normalizedWindowsPath(value);
+    for (const [hostRoot, runtimeRoot] of workspacePathBindings) {
+      const normalizedRoot = normalizedWindowsPath(hostRoot);
+      if (normalizedValue !== normalizedRoot && !normalizedValue.startsWith(`${normalizedRoot}\\`)) continue;
+      const relativePath = win32Path.relative(hostRoot, value);
+      return relativePath ? join(runtimeRoot, ...relativePath.split(win32Path.sep)) : resolve(runtimeRoot);
+    }
+    return process.platform === 'win32' ? resolve(value) : value;
+  }
+  if (value.startsWith('/')) return resolve(value);
+  const mappedBase = basePath ? mapCodexPathToRuntime(basePath) : '';
+  return mappedBase ? resolve(mappedBase, value) : resolve(value);
+}
+
+function runtimeWorkspaceEntries() {
+  return (codexSyncSettings?.workspace_roots || [])
+    .map((configuredRoot) => ({ configuredRoot, runtimeRoot: mapCodexPathToRuntime(configuredRoot) }))
+    .filter(({ runtimeRoot }) => runtimeRoot && existsSync(runtimeRoot));
+}
+
+function isPathInsideRoot(pathValue, rootValue) {
+  const filePath = resolve(pathValue).toLowerCase();
+  const rootPath = resolve(rootValue).toLowerCase();
+  return filePath === rootPath || filePath.startsWith(`${rootPath}${sep}`);
+}
 const textExtensions = new Set([
   '.json', '.jsonl', '.jsonc', '.md', '.txt', '.html', '.htm', '.csv', '.xml', '.yaml', '.yml', '.log',
   '.svg', '.sql', '.css', '.toml', '.ini', '.conf', '.cfg', '.properties', '.sh', '.bat', '.ps1',
@@ -111,6 +164,9 @@ const mimeTypes = new Map([
   ['.svg', 'image/svg+xml'],
 ]);
 let codexSyncRunning = false;
+let codexCollectionRunning = false;
+let codexCollectionStopRequested = false;
+let codexCollectionOperationId = null;
 let mediaProcessingCurrentDataId = null;
 let analysisRunRunning = false;
 let analysisRunCurrentItem = null;
@@ -155,6 +211,27 @@ async function initializeCodexSync() {
     if (!Array.isArray(codexSyncSettings.workspace_roots)) {
       codexSyncSettings.workspace_roots = approvedWorkspaceRoots;
     }
+    const configuredRoots = [];
+    for (const root of codexSyncSettings.workspace_roots.filter(Boolean)) {
+      const mappedRoot = mapCodexPathToRuntime(root);
+      const comparisonKey = mappedRoot && existsSync(mappedRoot) ? resolve(mappedRoot).toLowerCase() : String(root).toLowerCase();
+      if (configuredRoots.some((existingRoot) => {
+        const existingMappedRoot = mapCodexPathToRuntime(existingRoot);
+        const existingKey = existingMappedRoot && existsSync(existingMappedRoot) ? resolve(existingMappedRoot).toLowerCase() : String(existingRoot).toLowerCase();
+        return existingKey === comparisonKey;
+      })) continue;
+      configuredRoots.push(root);
+    }
+    for (const approvedRoot of approvedWorkspaceRoots) {
+      const runtimeRoot = mapCodexPathToRuntime(approvedRoot);
+      if (!runtimeRoot || !existsSync(runtimeRoot)) continue;
+      const alreadyConfigured = configuredRoots.some((root) => {
+        const mappedRoot = mapCodexPathToRuntime(root);
+        return mappedRoot && resolve(mappedRoot).toLowerCase() === resolve(runtimeRoot).toLowerCase();
+      });
+      if (!alreadyConfigured) configuredRoots.push(approvedRoot);
+    }
+    codexSyncSettings.workspace_roots = configuredRoots;
     await writeJsonFileAtomically(codexSettingsPath, codexSyncSettings);
   }
   codexSyncState = await readJsonFile(codexStatePath, { files: {}, last_run: null });
@@ -269,7 +346,11 @@ async function recordOperationHistory(type, result) {
   codexSyncState.histories[type] = [entry, ...history].slice(0, 200);
   const isQuietAutomaticCollection = type === 'codex' && result.mode === 'automatic'
     && !(result.collected || result.updated || result.artifacts_collected || result.artifacts_updated || result.tools_collected || result.tools_updated || result.failed);
-  if (result.operation_id && !isQuietAutomaticCollection) await closeOperationLog(result.operation_id, { status: result.failed ? 'failed' : 'completed', summary: result.failed ? '运行结束，仍有 ' + result.failed + ' 项失败' : '任务已完成', result });
+  if (result.operation_id && !isQuietAutomaticCollection) {
+    const status = result.interrupted ? 'interrupted' : result.failed ? 'failed' : 'completed';
+    const summary = result.interrupted ? '已按请求停止采集，已完成部分已保留' : result.failed ? '运行结束，仍有 ' + result.failed + ' 项失败' : '任务已完成';
+    await closeOperationLog(result.operation_id, { status, summary, result });
+  }
   else if (isQuietAutomaticCollection) codexSyncState.operation_logs = codexSyncState.operation_logs.filter((item) => item.operation_id !== result.operation_id);
   await persistOperationState();
 }
@@ -908,7 +989,7 @@ async function analysisQueueStatus() {
   };
 }
 
-async function startAnalysisBatch({ limit = 1, dataIds = null, automaticMode = null } = {}) {
+async function startAnalysisBatch({ limit = 1, dataIds = null, automaticMode = null, includeCompleted = false } = {}) {
   if (codexSyncRunning || analysisRunRunning || deletingRows) {
     throw Object.assign(new Error('另一项资料处理任务正在运行，请稍后重试。'), { status: 409 });
   }
@@ -949,7 +1030,7 @@ async function startAnalysisBatch({ limit = 1, dataIds = null, automaticMode = n
     const selectionLimit = automatic
       ? automaticMode === 'all' ? null : automaticMode
       : requestedIds?.length ?? boundedLimit;
-    const pending = await listPendingAnalysisDataIds(selectionLimit, requestedIds);
+    const pending = await listPendingAnalysisDataIds(selectionLimit, requestedIds, { includeCompleted });
     if (requestedIds && pending.length !== requestedIds.length) {
       throw Object.assign(new Error('部分所选资料已完成或不在待分析队列中，请刷新列表后重新选择。'), { status: 409 });
     }
@@ -982,6 +1063,163 @@ async function startAnalysisBatch({ limit = 1, dataIds = null, automaticMode = n
         await closeOperationLog(result.operation_id, { status: hasFailures ? 'failed' : 'completed', summary: result.error || (result.failed ? '分析结束，失败 ' + result.failed + ' 份' : '分析已完成，共处理 ' + result.finished_items + ' 份资料'), result });
       });
     return { result, completion };
+  } catch (error) {
+    analysisRunRunning = false;
+    throw error;
+  }
+}
+
+async function markManualConversationAnalysisRequested(dataIds) {
+  const records = await loadSidecarRecords();
+  const recordsById = new Map(records.map((record) => [record.data_id, record]));
+  const selected = dataIds.map((dataId) => recordsById.get(dataId));
+  if (selected.some((record) => !record || !isCodexConversationRecord(record)
+      || !record.extracted_text || record.record_status === 'transit' || record.record_status === 'deleted')) {
+    throw Object.assign(new Error('部分会话已变更、移出信息库或不可分析，请刷新会话列表后重试。'), { status: 409 });
+  }
+  for (const record of selected) {
+    record.source = {
+      ...record.source,
+      manual_analysis_requested: true,
+      manual_analysis_requested_at: new Date().toISOString(),
+    };
+    await writeJsonFileAtomically(join(recordDirectory, record.data_id + '.json'), record);
+    await updateInformationRecordMetadata(record, 'codex_conversation_manual_analysis_requested', {
+      screening_reason: record.source.analysis_screening?.reason || '',
+    });
+  }
+  return selected;
+}
+
+async function startConversationMessageAnalysis(selections) {
+  if (codexSyncRunning || analysisRunRunning || deletingRows) {
+    throw Object.assign(new Error('另一项资料处理任务正在运行，请稍后重试。'), { status: 409 });
+  }
+  analysisRunRunning = true;
+  try {
+  if (await pingDatabase() !== 'ready') {
+    throw Object.assign(new Error('数据库尚未就绪，暂时不能保存分析结果。'), { status: 503 });
+  }
+  const agentStatus = await getAnalysisAgentStatus();
+  if (!agentStatus.analysis_enabled) {
+    throw Object.assign(new Error('真实资料分析尚未启用，请检查模型接口和资料外发设置。'), { status: 409 });
+  }
+
+  const records = await loadSidecarRecords();
+  const recordsById = new Map(records.map((record) => [record.data_id, record]));
+  const grouped = new Map();
+  for (const selection of selections) {
+    const record = recordsById.get(selection.data_id);
+    if (!record || !isCodexConversationRecord(record) || record.extraction_status !== 'ready'
+        || record.record_status === 'transit' || record.record_status === 'deleted') {
+      throw Object.assign(new Error('所选会话已变更、移出信息库或不可分析，请刷新后重试。'), { status: 409 });
+    }
+    const current = grouped.get(record.data_id) || { record, selections: [] };
+    current.selections.push(...selection.messages);
+    grouped.set(record.data_id, current);
+  }
+  const selectedRecords = [...grouped.values()].map(({ record, selections: messages }) => ({
+    record,
+    chunks: conversationMessageChunks(record, messages),
+    messages,
+  }));
+  const operationId = await startOperationLog('analysis', {
+    title: '会话片段分析', mode: '手动勾选问答', total: selectedRecords.length,
+  });
+  const result = {
+    started_at: new Date().toISOString(),
+    selected: selectedRecords.length,
+    selected_messages: selectedRecords.reduce((sum, item) => sum + item.chunks.length, 0),
+    completed: 0,
+    failed: 0,
+    proposals_created: 0,
+    errors: [],
+    operation_id: operationId,
+  };
+  const completion = (async () => {
+    try {
+      for (const [index, item] of selectedRecords.entries()) {
+        const { record, chunks, messages } = item;
+        const runId = 'anrun_' + randomUUID();
+        const traceId = 'tr_' + randomUUID();
+        await advanceOperationLog(operationId, {
+          message: '正在分析所选会话内容', current: record.title, completed: index, total: selectedRecords.length,
+        });
+        try {
+          const requestPayload = {
+            data_id: record.data_id,
+            trace_id: traceId,
+            source_version: record.asset_version,
+            input_start: 0,
+            input_end: 0,
+            title: record.title,
+            source_object_type: 'codex_conversation',
+            preferred_bucket: record.source?.manual_routing?.mode === 'direct_target'
+              ? record.source.manual_routing.target_bucket : null,
+            input_truncated: false,
+            selection_mode: true,
+            selected_messages: chunks.map(({ turn_number, role }) => ({ turn_number, role })),
+            chunks,
+          };
+          const requestHash = createHash('sha256').update(JSON.stringify(requestPayload)).digest('hex');
+          await createAnalysisRun({
+            run_id: runId,
+            data_id: record.data_id,
+            source_version: record.asset_version,
+            trace_id: traceId,
+            model_name: agentStatus.model,
+            analysis_version: selectedConversationAnalysisVersion,
+            input_hash: requestHash,
+            input_truncated: false,
+            input_start: 0,
+            input_end: 0,
+          });
+          analysisRunCurrentItem = { data_id: record.data_id, title: record.title, started_at: new Date().toISOString() };
+          const modelResult = await analyzeTextRecord(requestPayload);
+          const persistedResult = {
+            ...modelResult,
+            analysis_stage: 'manual_message_selection',
+            selected_messages: chunks.map(({ turn_number, role }) => ({ turn_number, role })),
+            routes: modelResult.routes.map((route) => ({
+              ...route,
+              evidence: evidenceForRoute(route, chunks, record),
+            })),
+          };
+          const proposals = proposalRecordsFromResult(record, traceId, persistedResult);
+          await completeAnalysisRun(runId, persistedResult, proposals);
+          await logEvidenceCheck(operationId, result, modelResult.evidence_check, '所选会话片段');
+          result.completed += 1;
+          result.proposals_created += proposals.length;
+          await advanceOperationLog(operationId, {
+            message: '已完成所选会话片段分析', current: '', completed: index + 1, total: selectedRecords.length,
+            item: { data_id: record.data_id, title: record.title, status: 'completed', detail: chunks.length + ' 个所选片段 · 新增候选 ' + proposals.length + ' 条' },
+            tone: 'success',
+          });
+        } catch (error) {
+          await failAnalysisRun(runId, error.status ? 'http_' + error.status : 'analysis_failed', error.message || '所选会话分析失败。');
+          result.failed += 1;
+          result.errors.push(record.title + '：' + (error.message || '所选会话分析失败。'));
+          await advanceOperationLog(operationId, {
+            message: '所选会话片段分析失败', current: '', completed: index + 1, total: selectedRecords.length,
+            item: { data_id: record.data_id, title: record.title, status: 'failed', detail: error.message || '所选会话分析失败。' },
+            tone: 'error',
+          });
+        } finally {
+          analysisRunCurrentItem = null;
+        }
+      }
+    } finally {
+      result.completed_at = new Date().toISOString();
+      analysisRunCurrentItem = null;
+      analysisRunRunning = false;
+      await closeOperationLog(operationId, {
+        status: result.failed ? 'failed' : 'completed',
+        summary: result.failed ? '会话片段分析完成，失败 ' + result.failed + ' 份' : '会话片段分析已完成，共处理 ' + result.completed + ' 份',
+        result,
+      });
+    }
+  })();
+  return { result, completion };
   } catch (error) {
     analysisRunRunning = false;
     throw error;
@@ -1371,6 +1609,49 @@ async function loadSidecarRecords() {
   return records.sort((left, right) => right.ingested_at.localeCompare(left.ingested_at));
 }
 
+
+async function persistCodexAnalysisScreening(record, screening, eventType = 'codex_analysis_screening_updated') {
+  const updated = {
+    ...record,
+    source: { ...record.source, ...screening },
+    updated_at: new Date().toISOString(),
+  };
+  await writeJsonFileAtomically(join(recordDirectory, updated.data_id + '.json'), updated);
+  try {
+    await updateInformationRecordMetadata(updated, eventType, {
+      eligibility: screening.analysis_eligibility,
+      reason: screening.analysis_screening?.reason || '',
+    });
+  } catch (error) {
+    console.warn('Codex analysis screening database sync deferred for ' + updated.data_id + ': ' + (error.code || error.message));
+  }
+  return updated;
+}
+
+async function backfillCodexAnalysisScreening() {
+  // Manual uploads follow the routing chosen at import, including after an upgrade.
+  const records = (await loadSidecarRecords()).filter((record) => record.source?.permission_ref !== 'user_selected_file');
+  const recordsById = new Map(records.map((record) => [record.data_id, record]));
+  let updated = 0;
+  for (const record of records.filter((item) => item.source?.source_object_type === 'codex_conversation')) {
+    if (record.source.analysis_screening_version === codexAnalysisScreeningVersion) continue;
+    const screenedRecord = await persistCodexAnalysisScreening(record, screenStoredCodexConversation(record), 'codex_conversation_analysis_screened');
+    recordsById.set(record.data_id, screenedRecord);
+    updated += 1;
+  }
+  for (const record of records.filter((item) => item.source?.source_object_type === 'codex_task_output')) {
+    if (record.source.analysis_screening_version === codexAnalysisScreeningVersion) continue;
+    const relatedSessions = (record.source.related_sessions || []).map((entry) => recordsById.get(entry.data_id)).filter(Boolean);
+    await persistCodexAnalysisScreening(record, screenCodexArtifact({
+      sourceObjectType: 'codex_task_output',
+      path: record.source.source_uri || record.title,
+      relatedSessions,
+    }), 'codex_task_output_analysis_screened');
+    updated += 1;
+  }
+  return updated;
+}
+
 async function loadRecords(filters = {}) {
   const sidecarRecords = await loadSidecarRecords();
   if (await pingDatabase() !== 'ready') return sidecarRecords;
@@ -1392,12 +1673,23 @@ async function addSessionView(item) {
   if (item.source?.ingestion_mode === 'automatic_codex_session_sync' && item.file_ref) {
     const path = resolveDataFilePath(item.file_ref);
     if (allowedOriginalPath(path) && item.byte_size <= maximumCodexSessionBytes) {
-      original = await readFile(path, 'utf8').catch(() => null);
+      original = await readCodexSessionText(path, item.media_type).catch(() => null);
     }
   }
   const session = sessionDetail(item, original);
   if (session.turns.length) delete item.extracted_text;
   item.session = session;
+}
+
+async function readCodexSessionText(filePath, mediaType = '', maxBytes = maximumCodexSessionBytes) {
+  const bytes = await readFile(filePath);
+  if (String(mediaType).includes('zstd') || /\.jsonl\.zst$/i.test(filePath)) {
+    const decoded = await decompressCodexSessionBytes(bytes, maxBytes);
+    if (decoded.tooLarge || !decoded.bytes) throw new Error('Codex 压缩会话解压后超过大小限制。');
+    return decoded.bytes.toString('utf8');
+  }
+  if (bytes.length > maxBytes) throw new Error('Codex 会话超过大小限制。');
+  return bytes.toString('utf8');
 }
 
 async function appendImportEvent(record, result) {
@@ -1477,7 +1769,7 @@ async function refreshLegacyCodexSessionTitles() {
       try {
         const details = await stat(sourcePath);
         if (details.size <= maximumCodexSessionBytes) {
-          const source = await readFile(sourcePath, 'utf8');
+          const source = await readCodexSessionText(sourcePath, record.media_type);
           const parsed = parseCodexSession(source, {
             sessionId: record.source.source_object_id,
             title: record.title,
@@ -1522,6 +1814,11 @@ async function refreshLegacyCodexSessionTitles() {
   }
   if (refreshed) console.log(`Refreshed ${refreshed} legacy Codex session titles.`);
 }
+function codexSessionDataIdForPath(filePath) {
+  const canonicalPath = resolve(filePath).toLowerCase().replace(/\.jsonl\.zst$/i, '.jsonl');
+  return `mat_${createHash('sha256').update(canonicalPath).digest('hex').slice(0, 32)}`;
+}
+
 async function existingCodexRecord(dataId) {
   try {
     return JSON.parse(await readFile(join(recordDirectory, `${dataId}.json`), 'utf8'));
@@ -1531,7 +1828,7 @@ async function existingCodexRecord(dataId) {
   }
 }
 
-async function saveCodexSessionRecord(file, parsedSession, bytes, contentHash, dataId, previousRecord) {
+async function saveCodexSessionRecord(file, parsedSession, bytes, contentHash, dataId, previousRecord, libraryState, { sourceFiles = [], mediaType = null } = {}) {
   const now = new Date().toISOString();
   const storage = await storeOriginalBytes(bytes, contentHash);
   // Keep the safety cap aligned to complete turns instead of cutting a question or answer in half.
@@ -1545,7 +1842,7 @@ async function saveCodexSessionRecord(file, parsedSession, bytes, contentHash, d
   const fallbackTime = file.modifiedAt.toISOString();
   const record = {
     data_id: dataId,
-    asset_version: previousRecord ? previousRecord.asset_version + 1 : 1,
+    asset_version: Math.max(previousRecord?.asset_version || 0, libraryState.current_version || 0) + 1,
     bucket: 'information',
     asset_type: 'conversation',
     title: parsedSession.title,
@@ -1555,6 +1852,8 @@ async function saveCodexSessionRecord(file, parsedSession, bytes, contentHash, d
       source_object_type: 'codex_conversation',
       source_object_id: parsedSession.sessionId || file.path,
       source_uri: file.path,
+      source_uris: (sourceFiles.length ? sourceFiles : [file]).map((sourceFile) => sourceFile.path),
+      source_file_count: sourceFiles.length || 1,
       source_created_at: parsedSession.createdAt || fallbackTime,
       source_updated_at: parsedSession.lastActivityAt || fallbackTime,
       workspace_id: parsedSession.cwd,
@@ -1568,10 +1867,11 @@ async function saveCodexSessionRecord(file, parsedSession, bytes, contentHash, d
       conversation_turns: retainedTurns,
       conversation_turn_count: retainedTurns.length,
       conversation_truncated: retainedEnd < parsedSession.extractedText.length,
+      ...screenCodexConversation(parsedSession),
       storage_backend: storage.storageBackend,
       object_uri: storage.objectUri,
     },
-    media_type: 'application/x-ndjson',
+    media_type: mediaType || (file.compressed ? 'application/zstd' : 'application/x-ndjson'),
     file_ref: storage.relativeFilePath,
     content_hash: `sha256:${contentHash}`,
     byte_size: bytes.length,
@@ -1591,7 +1891,7 @@ async function saveCodexSessionRecord(file, parsedSession, bytes, contentHash, d
   await writeJsonFileAtomically(join(recordDirectory, `${dataId}.json`), record);
   await appendImportEvent(record, 'stored_in_information_library');
   try {
-    await saveCodexSessionToDatabase(record);
+    await saveCodexSessionToDatabase(record, { restoreDeleted: libraryState.status === 'deleted' });
   } catch (error) {
     console.warn(`Codex session database write deferred for ${dataId}: ${error.code || error.message}`);
   }
@@ -1622,8 +1922,19 @@ async function saveCodexFileRecord(file, sourceObjectType, relatedSessions = [],
   const pathKey = resolve(file.path).toLowerCase();
   const dataId = `mat_${createHash('sha256').update(pathKey).digest('hex').slice(0, 32)}`;
   const previousRecord = await existingCodexRecord(dataId);
-  const assetVersion = previousRecord ? previousRecord.asset_version + 1 : 1;
-  const priorHash = codexSyncState.files[pathKey]?.content_hash || previousRecord?.content_hash?.replace(/^sha256:/, '');
+  const libraryState = await getCodexRecordLibraryState(dataId);
+  const inTransit = libraryState.configured
+    ? libraryState.status === 'transit'
+    : previousRecord?.record_status === 'transit';
+  if (inTransit) return { changed: false, dataId, transit: true };
+  const activeLibraryRecord = libraryState.configured
+    ? Boolean(libraryState.status && libraryState.status !== 'deleted')
+    : Boolean(previousRecord);
+  const assetVersion = Math.max(previousRecord?.asset_version || 0, libraryState.current_version || 0) + 1;
+  const priorHash = libraryState.configured
+    ? (activeLibraryRecord ? libraryState.content_hash?.replace(/^sha256:/, '') : null)
+    : (activeLibraryRecord ? previousRecord?.content_hash?.replace(/^sha256:/, '') : null);
+  const analysisScreening = screenCodexArtifact({ sourceObjectType, path: file.path, relatedSessions });
   const supportedMedia = mediaProcessingSupports(extension);
   const needsMediaBackfill = supportedMedia && previousRecord?.source?.media_processing_version !== mediaProcessingVersion;
   const needsScannedPdfBackfill = extension === '.pdf'
@@ -1635,6 +1946,9 @@ async function saveCodexFileRecord(file, sourceObjectType, relatedSessions = [],
     && priorHash === contentHash
     && previousRecord?.source?.parser_version === codexSessionParserVersion
   ) {
+    if (previousRecord.source?.analysis_screening_version !== codexAnalysisScreeningVersion) {
+      await persistCodexAnalysisScreening(previousRecord, analysisScreening, 'codex_task_output_analysis_screened');
+    }
     return { changed: false, dataId };
   }
 
@@ -1646,10 +1960,10 @@ async function saveCodexFileRecord(file, sourceObjectType, relatedSessions = [],
   const now = new Date().toISOString();
   const storage = await storeOriginalBytes(storedBytes, contentHash);
 
-  const workspaceRoot = codexSyncSettings.workspace_roots.find((root) => {
-    const resolvedRoot = resolve(root).toLowerCase();
-    return pathKey.startsWith(`${resolvedRoot}${sep}`);
-  });
+  const workspaceRoot = runtimeWorkspaceEntries().find(({ runtimeRoot }) => {
+    const resolvedRoot = resolve(runtimeRoot).toLowerCase();
+    return pathKey === resolvedRoot || pathKey.startsWith(`${resolvedRoot}${sep}`);
+  })?.configuredRoot || null;
   const record = {
     data_id: dataId,
     asset_version: assetVersion,
@@ -1672,6 +1986,7 @@ async function saveCodexFileRecord(file, sourceObjectType, relatedSessions = [],
         data_id: session.data_id,
         relation_type: sourceObjectType === 'codex_task_output' ? 'codex_session_produced_file' : 'codex_session_modified_file',
       })),
+      ...analysisScreening,
       parser_version: codexSessionParserVersion,
       text_extraction_version: textExtractionVersion,
       ...mediaProcessingVersionMetadata(extension, extraction),
@@ -1702,7 +2017,7 @@ async function saveCodexFileRecord(file, sourceObjectType, relatedSessions = [],
   await writeJsonFileAtomically(join(recordDirectory, `${dataId}.json`), record);
   await appendImportEvent(record, 'stored_in_information_library');
   try {
-    await saveCodexSessionToDatabase(record);
+    await saveCodexSessionToDatabase(record, { restoreDeleted: libraryState.status === 'deleted' });
   } catch (error) {
     console.warn(`Codex file database write deferred for ${dataId}: ${error.code || error.message}`);
   }
@@ -1736,7 +2051,9 @@ function sessionsForWorkspace(sessions, file) {
   const normalizedPath = resolve(file.path).toLowerCase();
   return sessions.filter((session) => {
     if (!session.parsed.cwd || !session.parsed.createdAt || !session.parsed.lastActivityAt) return false;
-    const workspace = resolve(session.parsed.cwd).toLowerCase();
+    const workspacePath = mapCodexPathToRuntime(session.parsed.cwd);
+    if (!workspacePath) return false;
+    const workspace = resolve(workspacePath).toLowerCase();
     if (normalizedPath !== workspace && !normalizedPath.startsWith(`${workspace}${sep}`)) return false;
     const start = Date.parse(session.parsed.createdAt) - 2 * 60 * 1000;
     const end = Date.parse(session.parsed.lastActivityAt) + workspaceCollectionGraceMs;
@@ -1744,30 +2061,113 @@ function sessionsForWorkspace(sessions, file) {
   });
 }
 
-async function collectWorkspaceArtifacts(sessions, result, includeUnchangedSessions = false) {
-  const roots = codexSyncSettings.workspace_roots;
-  const changedSessions = sessions.filter((session) => session.changed || includeUnchangedSessions);
+function markCodexCollectionInterrupted(result) {
+  result.interrupted = true;
+  result.interrupted_at ||= new Date().toISOString();
+  result.interruption_reason = 'user_requested';
+}
+
+function codexCollectionShouldStop(result = null) {
+  if (!codexCollectionStopRequested) return false;
+  if (result) markCodexCollectionInterrupted(result);
+  return true;
+}
+
+async function collectWorkspaceArtifacts(sessions, result, includeUnchangedSessions = false, includeWorkspaceScan = true) {
+  if (codexCollectionShouldStop(result)) return;
+  const entries = runtimeWorkspaceEntries();
+  const changedSessions = sessions.filter((session) => session.changed || includeUnchangedSessions || session.parsed.fileCitations?.length);
   const candidates = new Map();
 
-  for (const root of roots) {
-    const normalizedRoot = resolve(root).toLowerCase();
+  const addCandidate = (file, linkedSessions, explicit = false) => {
+    const pathKey = resolve(file.path).toLowerCase();
+    const current = candidates.get(pathKey);
+    if (current) {
+      current.linkedSessions = [...new Map([...current.linkedSessions, ...linkedSessions].map((session) => [session.data_id, session])).values()];
+      current.explicit ||= explicit;
+      return;
+    }
+    candidates.set(pathKey, { file, linkedSessions, explicit });
+  };
+
+  for (const session of changedSessions) {
+    if (codexCollectionShouldStop(result)) return;
+    for (const citation of session.parsed.fileCitations || []) {
+      if (codexCollectionShouldStop(result)) return;
+      if (citation.purpose && citation.purpose !== 'output') continue;
+      const citedPath = mapCodexPathToRuntime(citation.path, session.parsed.cwd);
+      const entry = entries.find(({ runtimeRoot }) => isPathInsideRoot(citedPath, runtimeRoot));
+      if (!entry) {
+        result.artifacts_skipped_outside_workspace = (result.artifacts_skipped_outside_workspace || 0) + 1;
+        result.artifact_warnings ||= [];
+        result.artifact_warnings.push(`${citation.path}：引用的任务产出不在已挂载工作区内`);
+        continue;
+      }
+      try {
+        const details = await stat(citedPath);
+        if (!details.isFile()) continue;
+        addCandidate({ path: citedPath, size: details.size, modifiedAt: details.mtime, modifiedAtMs: details.mtimeMs, createdAt: details.birthtime }, [session], true);
+      } catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'EACCES' && error.code !== 'EPERM') throw error;
+        result.artifact_warnings ||= [];
+        result.artifact_warnings.push(`${citation.path}：引用的任务产出文件当前不可访问`);
+      }
+    }
+  }
+
+  if (!includeWorkspaceScan) {
+    result.workspace_scan_mode = 'explicit_citations_only';
+    return;
+  }
+  result.workspace_scan_mode = 'workspace_roots';
+
+  const workspaceRootMap = new Map();
+  for (const session of changedSessions) {
+    const workspace = mapCodexPathToRuntime(session.parsed.cwd || '');
+    if (!workspace || !entries.some(({ runtimeRoot }) => isPathInsideRoot(workspace, runtimeRoot))) continue;
+    const resolvedWorkspace = resolve(workspace);
+    workspaceRootMap.set(resolvedWorkspace.toLowerCase(), resolvedWorkspace);
+  }
+  const possibleRoots = [...workspaceRootMap.values()].sort((left, right) => left.length - right.length);
+  const scanRoots = possibleRoots.filter((root, index) =>
+    !possibleRoots.slice(0, index).some((parent) => isPathInsideRoot(root, parent)));
+  const workspaceScanLimit = 30_000;
+  result.workspace_scan_roots = scanRoots.map((root) => basename(root));
+
+  for (const workspaceRoot of scanRoots) {
+    if (codexCollectionShouldStop(result)) return;
     const rootSessions = changedSessions.filter((session) => {
-      const workspace = resolve(session.parsed.cwd || '').toLowerCase();
-      return workspace === normalizedRoot || workspace.startsWith(`${normalizedRoot}${sep}`);
+      const workspace = mapCodexPathToRuntime(session.parsed.cwd || '');
+      return workspace && isPathInsideRoot(workspace, workspaceRoot);
     });
-    if (!rootSessions.length) continue;
-    const { files, truncated } = await listWorkspaceFiles(root);
-    result.workspace_files_truncated ||= truncated;
-    for (const file of files) {
+    const scan = await listWorkspaceFiles(workspaceRoot, workspaceScanLimit, {
+      shouldStop: () => codexCollectionStopRequested,
+      progressEvery: 1_000,
+      onProgress: async (fileCount) => {
+        await advanceOperationLog(result.operation_id, {
+          message: '正在扫描工作区 ' + basename(workspaceRoot) + '，已检查 ' + fileCount + ' 个文件',
+          current: basename(workspaceRoot),
+          completed: fileCount,
+          total: workspaceScanLimit,
+        });
+      },
+    });
+    result.workspace_files_scanned += scan.files.length;
+    result.workspace_files_truncated ||= scan.truncated;
+    if (scan.stopped || codexCollectionShouldStop(result)) return;
+
+    for (const file of scan.files) {
+      if (codexCollectionShouldStop(result)) return;
       const sourceType = codexObjectTypeForFile(file.path);
       if (['codex_skill', 'codex_mcp_config', 'codex_project_instruction'].includes(sourceType)) continue;
       const linkedSessions = sessionsForWorkspace(rootSessions, file);
       if (!linkedSessions.length) continue;
-      candidates.set(resolve(file.path).toLowerCase(), { file, linkedSessions });
+      addCandidate(file, linkedSessions, false);
     }
   }
 
   for (const [pathKey, candidate] of candidates) {
+    if (codexCollectionShouldStop(result)) return;
     if (result.artifacts_collected + result.artifacts_updated >= maximumCollectedFilesPerRun) {
       result.workspace_files_truncated = true;
       break;
@@ -1793,10 +2193,11 @@ async function collectWorkspaceArtifacts(sessions, result, includeUnchangedSessi
     }
   }
 }
-
 async function collectCodexToolConfigurations(result) {
-  const files = await listCodexToolConfigFiles(codexHome, codexSyncSettings.workspace_roots);
+  if (codexCollectionShouldStop(result)) return;
+  const files = await listCodexToolConfigFiles(codexHome, runtimeWorkspaceEntries().map(({ runtimeRoot }) => runtimeRoot));
   for (const file of files) {
+    if (codexCollectionShouldStop(result)) return;
     if (file.size > maximumWorkspaceFileBytes) {
       result.tools_skipped_large += 1;
       continue;
@@ -1837,6 +2238,9 @@ async function runProjectMaterialImport() {
     skipped_existing: 0,
     skipped_large: 0,
     skipped_tool_config: 0,
+    workspace_files_scanned: 0,
+    workspace_scan_roots: [],
+    workspace_scan_mode: 'workspace_roots',
     workspace_files_truncated: false,
     failed: 0,
     errors: [],
@@ -1853,16 +2257,20 @@ async function runProjectMaterialImport() {
     for (const sessionFile of sessionFiles) {
       if (sessionFile.size > maximumCodexSessionBytes) continue;
       try {
-        const bytes = await readFile(sessionFile.path);
+        const source = await readCodexSessionText(
+          sessionFile.path,
+          sessionFile.compressed ? 'application/zstd' : '',
+          maximumCodexSessionBytes,
+        );
         const afterRead = await stat(sessionFile.path);
         if (afterRead.size !== sessionFile.size || afterRead.mtimeMs !== sessionFile.modifiedAtMs) continue;
-        const parsed = parseCodexSession(bytes.toString('utf8'), {
-          sessionId: basename(sessionFile.path),
+        const parsed = parseCodexSession(source, {
+          sessionId: basename(sessionFile.path).replace(/\.jsonl(?:\.zst)?$/i, ''),
           createdAt: sessionFile.modifiedAt.toISOString(),
         });
         if (parsed.messages.length === 0) continue;
         sessionContexts.push({
-          data_id: `mat_${createHash('sha256').update(resolve(sessionFile.path).toLowerCase()).digest('hex').slice(0, 32)}`,
+          data_id: codexSessionDataIdForPath(sessionFile.path),
           file: sessionFile,
           parsed,
           changed: false,
@@ -1873,8 +2281,8 @@ async function runProjectMaterialImport() {
       }
     }
 
-    for (const root of codexSyncSettings.workspace_roots) {
-      const scan = await listWorkspaceFiles(root);
+    for (const { runtimeRoot } of runtimeWorkspaceEntries()) {
+      const scan = await listWorkspaceFiles(runtimeRoot);
       result.workspace_files_truncated ||= scan.truncated;
       for (const file of scan.files) candidates.set(resolve(file.path).toLowerCase(), file);
     }
@@ -1955,25 +2363,37 @@ async function runProjectMaterialImport() {
   return result;
 }
 
-async function runCodexCollection({ automatic = false, startDate, endDate } = {}) {
+async function runCodexCollection({ automatic = false, startDate, endDate, includeWorkspaceScan = true } = {}) {
   if (codexSyncRunning) {
     throw Object.assign(new Error('正在采集 Codex 会话，请等当前任务完成后再试。'), { status: 409 });
   }
   codexSyncRunning = true;
+  codexCollectionRunning = true;
+  codexCollectionStopRequested = false;
   const result = {
     mode: automatic ? 'automatic' : 'manual',
     started_at: new Date().toISOString(),
     found: 0,
+    found_files: 0,
+    conversation_found: 0,
+    compressed_found: 0,
     collected: 0,
     updated: 0,
     unchanged: 0,
     skipped_recent: 0,
+    skipped_before_auto_after: 0,
+    skipped_internal: 0,
     skipped_large: 0,
     skipped_empty: 0,
+    skipped_outside_range: 0,
+    skipped_transit: 0,
+    date_range_matched: 0,
     artifacts_collected: 0,
     artifacts_updated: 0,
     artifacts_unchanged: 0,
     artifacts_skipped_large: 0,
+    artifacts_skipped_outside_workspace: 0,
+    artifact_warnings: [],
     tools_collected: 0,
     tools_updated: 0,
     tools_unchanged: 0,
@@ -1983,6 +2403,7 @@ async function runCodexCollection({ automatic = false, startDate, endDate } = {}
     errors: [],
   };
   result.operation_id = await startOperationLog('codex', { title: 'Codex 会话采集', mode: automatic ? '自动采集' : '手动采集' });
+  codexCollectionOperationId = result.operation_id;
   await advanceOperationLog(result.operation_id, { message: '正在查找 Codex 会话记录与关联文件' });
 
   try {
@@ -1990,114 +2411,275 @@ async function runCodexCollection({ automatic = false, startDate, endDate } = {}
     const files = await listCodexSessionFiles(codexHome);
     const now = Date.now();
     const sessionsForArtifactLinking = [];
-    result.found = files.length;
-
-    let sessionIndex = 0;
-    let lastLoggedItemCount = 0;
+    result.found_files = files.length;
+    result.compressed_found = files.filter((file) => file.compressed).length;
+    result.date_range = range ? { start_date: startDate, end_date: endDate, basis: 'last_activity_at' } : null;
     result.item_results = [];
+
+    const sessionRecordsById = new Map();
+    for (const record of await loadSidecarRecords()) {
+      if (record.source?.source_object_type !== 'codex_conversation'
+          || record.source?.source_system !== 'codex'
+          || !record.source?.source_object_id) continue;
+      const current = sessionRecordsById.get(record.source.source_object_id);
+      if (!current || Date.parse(record.updated_at || '') > Date.parse(current.updated_at || '')) {
+        sessionRecordsById.set(record.source.source_object_id, record);
+      }
+    }
+
+    const sessionGroupsById = new Map();
+    let fileIndex = 0;
+    let lastLoggedItemCount = 0;
     for (const file of files) {
-      sessionIndex += 1;
+      if (codexCollectionShouldStop(result)) break;
+      fileIndex += 1;
       const pathKey = resolve(file.path).toLowerCase();
-      if (automatic) {
-        const autoAfter = new Date(codexSyncSettings.auto_after).getTime();
-        if (file.modifiedAt.getTime() < autoAfter && !codexSyncState.files[pathKey]) continue;
-      }
-      if (now - file.modifiedAt.getTime() < codexQuietPeriodMs) {
-        result.skipped_recent += 1;
-        continue;
-      }
+
       if (file.size > maximumCodexSessionBytes) {
         result.skipped_large += 1;
+        result.item_results.push({ title: basename(file.path), status: 'skipped', reason: 'file_too_large' });
         continue;
       }
 
       try {
-        const bytes = await readFile(file.path);
+        const sourceBytes = await readFile(file.path);
         const afterRead = await stat(file.path);
         if (afterRead.size !== file.size || afterRead.mtimeMs !== file.modifiedAtMs) {
           result.skipped_recent += 1;
+          result.item_results.push({ title: basename(file.path), status: 'skipped', reason: 'changed_while_reading' });
           continue;
         }
-        const contentHash = createHash('sha256').update(bytes).digest('hex');
-        const dataId = `mat_${createHash('sha256').update(pathKey).digest('hex').slice(0, 32)}`;
-        const previousRecord = await existingCodexRecord(dataId);
-        const parsedSession = parseCodexSession(bytes.toString('utf8'), {
-          sessionId: file.path.split(/[\\/]/).at(-1),
+        const decoded = file.compressed
+          ? await decompressCodexSessionBytes(sourceBytes, maximumCodexSessionBytes)
+          : { bytes: sourceBytes, tooLarge: sourceBytes.length > maximumCodexSessionBytes };
+        if (decoded.tooLarge) {
+          result.skipped_large += 1;
+          result.item_results.push({ title: basename(file.path), status: 'skipped', reason: 'expanded_file_too_large' });
+          continue;
+        }
+        const contentHash = createHash('sha256').update(sourceBytes).digest('hex');
+        const parsedSession = parseCodexSession(decoded.bytes.toString('utf8'), {
+          sessionId: basename(file.path).replace(/\.jsonl(?:\.zst)?$/i, ''),
           createdAt: file.modifiedAt.toISOString(),
           cwd: null,
         });
+        if (parsedSession.isInternal) {
+          result.skipped_internal += 1;
+          result.item_results.push({ title: basename(file.path), status: 'skipped', reason: 'internal_rollout', detail: parsedSession.internalRole || parsedSession.threadSource || 'internal' });
+          continue;
+        }
         if (parsedSession.messages.length === 0) {
           result.skipped_empty += 1;
-          continue;
-        }
-        const parsedDate = new Date(parsedSession.createdAt || file.modifiedAt);
-        const sessionDate = Number.isNaN(parsedDate.getTime()) ? file.modifiedAt : parsedDate;
-        if (range && (sessionDate < range.start || sessionDate > range.end)) continue;
-
-        const previousFileState = codexSyncState.files[pathKey];
-        const priorHash = previousFileState?.content_hash || previousRecord?.content_hash?.replace(/^sha256:/, '');
-        const parserVersion = previousFileState?.parser_version || previousRecord?.source?.parser_version;
-        const needsTitleRefresh = priorHash === contentHash
-          && previousRecord
-          && Number(previousRecord.source?.title_parser_version || 0) < codexSessionTitleVersion
-          && isLegacyAttachmentTitle(previousRecord.title)
-          && previousRecord.title !== parsedSession.title;
-        if (priorHash === contentHash && !needsTitleRefresh) {
-          result.unchanged += 1;
-          sessionsForArtifactLinking.push({ data_id: dataId, file, parsed: parsedSession, changed: false });
-          result.item_results ||= [];
-          result.item_results.push({ data_id: dataId, title: previousRecord?.title || parsedSession.title, status: 'unchanged' });
-          codexSyncState.files[pathKey] = { content_hash: contentHash, data_id: dataId, modified_at: file.modifiedAt.toISOString(), parser_version: codexSessionParserVersion };
+          result.item_results.push({ title: basename(file.path), status: 'skipped', reason: 'no_conversation_messages' });
           continue;
         }
 
-        if (needsTitleRefresh) {
-          const previousTitle = previousRecord.title;
-          previousRecord.title = parsedSession.title;
-          previousRecord.source.title_parser_version = codexSessionTitleVersion;
-          previousRecord.updated_at = new Date().toISOString();
-          await writeJsonFileAtomically(join(recordDirectory, `${dataId}.json`), previousRecord);
-          try {
-            await updateCodexSessionDisplayTitle(previousRecord, previousTitle);
-          } catch (error) {
-            console.warn(`Codex session title sync deferred for ${dataId}: ${error.message}`);
-          }
-          result.updated += 1;
-          sessionsForArtifactLinking.push({ data_id: dataId, file, parsed: parsedSession, changed: true });
-          result.item_results ||= [];
-          result.item_results.push({ data_id: dataId, title: parsedSession.title, status: 'title_updated' });
-          codexSyncState.files[pathKey] = { content_hash: contentHash, data_id: dataId, modified_at: file.modifiedAt.toISOString(), parser_version: codexSessionParserVersion };
-          continue;
-        }
-
-        const record = await saveCodexSessionRecord(file, parsedSession, bytes, contentHash, dataId, previousRecord);
-        sessionsForArtifactLinking.push({ data_id: dataId, file, parsed: parsedSession, changed: true });
-        codexSyncState.files[pathKey] = { content_hash: contentHash, data_id: dataId, modified_at: file.modifiedAt.toISOString(), parser_version: codexSessionParserVersion };
-        result.item_results ||= [];
-        if (record.asset_version === 1) { result.collected += 1; result.item_results.push({ data_id: dataId, title: record.title, status: 'collected' }); }
-        else { result.updated += 1; result.item_results.push({ data_id: dataId, title: record.title, status: 'updated' }); }
+        const sessionId = parsedSession.sessionId || basename(file.path).replace(/\.jsonl(?:\.zst)?$/i, '');
+        const group = sessionGroupsById.get(sessionId) || { sessionId, candidates: [] };
+        group.candidates.push({ file, pathKey, contentHash, parsed: parsedSession });
+        sessionGroupsById.set(sessionId, group);
       } catch (error) {
         result.failed += 1;
-        result.errors.push(`${file.path.split(/[\\/]/).at(-1)}：${error.message}`);
-        result.item_results ||= [];
+        result.errors.push(`${basename(file.path)}：${error.message}`);
         result.item_results.push({ title: basename(file.path), status: 'failed', detail: error.message });
-        await advanceOperationLog(result.operation_id, { message: '会话采集失败', current: '', completed: sessionIndex, total: files.length, item: { title: basename(file.path), status: 'failed', detail: error.message }, tone: 'error' });
+        await advanceOperationLog(result.operation_id, { message: '会话文件读取失败', current: basename(file.path), completed: fileIndex, total: files.length, item: { title: basename(file.path), status: 'failed', detail: error.message }, tone: 'error' });
       }
-      if (sessionIndex === 1 || sessionIndex === files.length || sessionIndex % 10 === 0) {
+
+      if (fileIndex === 1 || fileIndex === files.length || fileIndex % 10 === 0) {
         const items = result.item_results.slice(lastLoggedItemCount);
         lastLoggedItemCount = result.item_results.length;
-        await advanceOperationLog(result.operation_id, { message: '已检查 ' + sessionIndex + ' / ' + files.length + ' 个会话', current: basename(file.path), completed: sessionIndex, total: files.length, items });
+        await advanceOperationLog(result.operation_id, { message: '已扫描 ' + fileIndex + ' / ' + files.length + ' 个 rollout 文件', current: basename(file.path), completed: fileIndex, total: files.length, items });
       }
     }
-    await advanceOperationLog(result.operation_id, { message: '正在采集会话关联的任务产出文件', current: '', completed: files.length, total: files.length });
-    await collectWorkspaceArtifacts(sessionsForArtifactLinking, result, !automatic);
-    await advanceOperationLog(result.operation_id, { message: '正在登记 Skill 与 MCP 配置' });
-    await collectCodexToolConfigurations(result);
+
+    const choosePrimaryCandidate = (group) => {
+      const normalizedSessionId = String(group.sessionId || '').toLowerCase();
+      const rootCandidates = group.candidates.filter((candidate) => {
+        const name = basename(candidate.file.path).toLowerCase();
+        return name.endsWith(`-${normalizedSessionId}.jsonl`) || name.endsWith(`-${normalizedSessionId}.jsonl.zst`);
+      });
+      return [...(rootCandidates.length ? rootCandidates : group.candidates)].sort((left, right) => left.file.modifiedAtMs - right.file.modifiedAtMs).at(-1);
+    };
+    const logicalSessions = [...sessionGroupsById.values()]
+      .map((group) => {
+        const candidates = [...group.candidates].sort((left, right) => left.file.modifiedAtMs - right.file.modifiedAtMs);
+        const primary = choosePrimaryCandidate({ ...group, candidates });
+        const parsed = mergeCodexSessions(candidates.map((candidate) => candidate.parsed), { sessionId: group.sessionId });
+        const groupHash = createHash('sha256')
+          .update(JSON.stringify(candidates.map((candidate) => ({ path: candidate.pathKey, content_hash: candidate.contentHash }))))
+          .digest('hex');
+        // Keep only parsed conversation content during grouping. The raw source is read
+        // after date and state filters select a logical session for persistence.
+        const sourceMediaType = primary.file.compressed ? 'application/zstd' : 'application/x-ndjson';
+        return { ...group, candidates, primary, parsed, contentHash: groupHash, sourceMediaType };
+      })
+      .sort((left, right) => Date.parse(left.parsed.lastActivityAt || '') - Date.parse(right.parsed.lastActivityAt || ''));
+
+    result.conversation_found = logicalSessions.length;
+    result.found = logicalSessions.length;
+    const rememberCandidateState = (group, dataId) => {
+      for (const candidate of group.candidates) {
+        codexSyncState.files[candidate.pathKey] = {
+          content_hash: candidate.contentHash,
+          data_id: dataId,
+          modified_at: candidate.file.modifiedAt.toISOString(),
+          parser_version: codexSessionParserVersion,
+        };
+      }
+    };
+    const findExistingRecord = async (group, preferredRecord = null) => {
+      if (preferredRecord) return { dataId: preferredRecord.data_id, record: preferredRecord };
+      for (const candidate of [group.primary, ...group.candidates.filter((item) => item !== group.primary)]) {
+        const candidateDataId = codexSessionDataIdForPath(candidate.file.path);
+        const record = await existingCodexRecord(candidateDataId);
+        if (record) return { dataId: candidateDataId, record };
+      }
+      return { dataId: codexSessionDataIdForPath(group.primary.file.path), record: null };
+    };
+
+    let sessionIndex = 0;
+    lastLoggedItemCount = result.item_results.length;
+    for (const group of logicalSessions) {
+      if (codexCollectionShouldStop(result)) break;
+      sessionIndex += 1;
+      const parsedSession = group.parsed;
+      const previousBySessionId = sessionRecordsById.get(group.sessionId) || null;
+      const existing = await findExistingRecord(group, previousBySessionId);
+      const dataId = existing.dataId;
+      let previousRecord = existing.record;
+      const libraryState = await getCodexRecordLibraryState(dataId);
+      const activityTime = Date.parse(parsedSession.lastActivityAt || '') || group.primary.file.modifiedAt.getTime();
+
+      if (automatic) {
+        const autoAfter = new Date(codexSyncSettings.auto_after).getTime();
+        const knownFileState = group.candidates.some((candidate) => codexSyncState.files[candidate.pathKey]);
+        const knownSession = Boolean(previousBySessionId || previousRecord || libraryState.status === 'deleted');
+        if (activityTime < autoAfter && !knownFileState && !knownSession) {
+          result.skipped_before_auto_after += 1;
+          result.item_results.push({ title: parsedSession.title, status: 'skipped', reason: 'before_auto_after', source_file_count: group.candidates.length });
+          continue;
+        }
+        if (now - activityTime < codexQuietPeriodMs) {
+          result.skipped_recent += 1;
+          result.item_results.push({ title: parsedSession.title, status: 'skipped', reason: 'recently_modified', source_file_count: group.candidates.length });
+          continue;
+        }
+      }
+
+      const activityDate = new Date(parsedSession.lastActivityAt || group.primary.file.modifiedAt);
+      const sessionDate = Number.isNaN(activityDate.getTime()) ? group.primary.file.modifiedAt : activityDate;
+      if (range && (sessionDate < range.start || sessionDate > range.end)) {
+        result.skipped_outside_range += 1;
+        result.item_results.push({ title: parsedSession.title, status: 'skipped', reason: 'outside_date_range', source_file_count: group.candidates.length });
+        continue;
+      }
+      result.date_range_matched += 1;
+
+      const inTransit = libraryState.configured
+        ? libraryState.status === 'transit'
+        : previousRecord?.record_status === 'transit';
+      if (inTransit) {
+        result.skipped_transit += 1;
+        result.item_results.push({ data_id: dataId, title: parsedSession.title, status: 'skipped', reason: 'in_transit', source_file_count: group.candidates.length });
+        continue;
+      }
+
+      const analysisScreening = screenCodexConversation(parsedSession);
+      if (previousRecord && previousRecord.source?.analysis_screening_version !== codexAnalysisScreeningVersion) {
+        previousRecord = await persistCodexAnalysisScreening(previousRecord, analysisScreening, 'codex_conversation_analysis_screened');
+      }
+      const activeLibraryRecord = libraryState.configured
+        ? Boolean(libraryState.status && libraryState.status !== 'deleted')
+        : Boolean(previousRecord);
+      const priorHash = libraryState.configured
+        ? (activeLibraryRecord ? libraryState.content_hash?.replace(/^sha256:/, '') : null)
+        : (activeLibraryRecord ? previousRecord?.content_hash?.replace(/^sha256:/, '') : null);
+      const needsTitleRefresh = priorHash === group.contentHash
+        && previousRecord
+        && Number(previousRecord.source?.title_parser_version || 0) < codexSessionTitleVersion
+        && isLegacyAttachmentTitle(previousRecord.title)
+        && previousRecord.title !== parsedSession.title;
+
+      if (priorHash === group.contentHash && !needsTitleRefresh) {
+        result.unchanged += 1;
+        sessionsForArtifactLinking.push({ data_id: dataId, file: group.primary.file, parsed: parsedSession, changed: false });
+        result.item_results.push({ data_id: dataId, title: previousRecord?.title || parsedSession.title, status: 'unchanged', source_file_count: group.candidates.length });
+        if (parsedSession.sessionId) sessionRecordsById.set(parsedSession.sessionId, previousRecord || { data_id: dataId });
+        rememberCandidateState(group, dataId);
+        continue;
+      }
+
+      if (needsTitleRefresh) {
+        const previousTitle = previousRecord.title;
+        previousRecord.title = parsedSession.title;
+        previousRecord.source.title_parser_version = codexSessionTitleVersion;
+        previousRecord.updated_at = new Date().toISOString();
+        await writeJsonFileAtomically(join(recordDirectory, `${dataId}.json`), previousRecord);
+        try {
+          await updateCodexSessionDisplayTitle(previousRecord, previousTitle);
+        } catch (error) {
+          console.warn(`Codex session title sync deferred for ${dataId}: ${error.message}`);
+        }
+        result.updated += 1;
+        sessionsForArtifactLinking.push({ data_id: dataId, file: group.primary.file, parsed: parsedSession, changed: true });
+        result.item_results.push({ data_id: dataId, title: parsedSession.title, status: 'title_updated', source_file_count: group.candidates.length });
+        if (parsedSession.sessionId) sessionRecordsById.set(parsedSession.sessionId, previousRecord);
+        rememberCandidateState(group, dataId);
+        continue;
+      }
+
+      const primarySourceBytes = await readFile(group.primary.file.path);
+      const primaryAfterRead = await stat(group.primary.file.path);
+      if (primaryAfterRead.size !== group.primary.file.size || primaryAfterRead.mtimeMs !== group.primary.file.modifiedAtMs) {
+        result.skipped_recent += 1;
+        result.item_results.push({ data_id: dataId, title: parsedSession.title, status: 'skipped', reason: 'changed_while_reading', source_file_count: group.candidates.length });
+        continue;
+      }
+      const record = await saveCodexSessionRecord(
+        group.primary.file,
+        parsedSession,
+        primarySourceBytes,
+        group.contentHash,
+        dataId,
+        previousRecord,
+        libraryState,
+        {
+          sourceFiles: group.candidates.map((candidate) => candidate.file),
+          mediaType: group.sourceMediaType,
+        },
+      );
+      sessionsForArtifactLinking.push({ data_id: dataId, file: group.primary.file, parsed: parsedSession, changed: true });
+      if (parsedSession.sessionId) sessionRecordsById.set(parsedSession.sessionId, record);
+      rememberCandidateState(group, dataId);
+      if (!activeLibraryRecord) {
+        result.collected += 1;
+        result.item_results.push({ data_id: dataId, title: record.title, status: 'collected', source_file_count: group.candidates.length });
+      } else {
+        result.updated += 1;
+        result.item_results.push({ data_id: dataId, title: record.title, status: 'updated', source_file_count: group.candidates.length });
+      }
+
+      if (sessionIndex === 1 || sessionIndex === logicalSessions.length || sessionIndex % 10 === 0) {
+        const items = result.item_results.slice(lastLoggedItemCount);
+        lastLoggedItemCount = result.item_results.length;
+        await advanceOperationLog(result.operation_id, { message: '已处理 ' + sessionIndex + ' / ' + logicalSessions.length + ' 个逻辑会话', current: parsedSession.title, completed: sessionIndex, total: logicalSessions.length, items });
+      }
+    }
+
+    if (!codexCollectionShouldStop(result)) {
+      await advanceOperationLog(result.operation_id, { message: '正在采集会话关联的任务产出文件', current: '', completed: logicalSessions.length, total: logicalSessions.length });
+      await collectWorkspaceArtifacts(sessionsForArtifactLinking, result, !automatic, includeWorkspaceScan);
+    }
+    if (!codexCollectionShouldStop(result)) {
+      await advanceOperationLog(result.operation_id, { message: '正在登记 Skill 与 MCP 配置' });
+      await collectCodexToolConfigurations(result);
+    }
   } catch (error) {
     result.failed += 1;
     result.errors.push('Codex 采集任务无法完成：' + error.message);
     throw error;
   } finally {
+    if (codexCollectionStopRequested) markCodexCollectionInterrupted(result);
     result.completed_at = new Date().toISOString();
     codexSyncState.last_run = result;
     if (automatic) codexSyncState.last_automatic_run = result;
@@ -2107,16 +2689,20 @@ async function runCodexCollection({ automatic = false, startDate, endDate } = {}
       await persistOperationState();
     } finally {
       codexSyncRunning = false;
+      codexCollectionRunning = false;
+      codexCollectionStopRequested = false;
+      codexCollectionOperationId = null;
     }
   }
   return result;
 }
-
 function codexSyncStatus() {
   return {
     auto_enabled: codexSyncSettings.auto_enabled,
     auto_after: codexSyncSettings.auto_after,
     running: codexSyncRunning,
+    collection_running: codexCollectionRunning,
+    stopping: codexCollectionRunning && codexCollectionStopRequested,
     codex_home: codexHome,
     session_directories: [join(codexHome, 'sessions'), join(codexHome, 'archived_sessions')],
     workspace_roots: codexSyncSettings.workspace_roots,
@@ -2162,9 +2748,9 @@ async function importFileCore(formData, operationId) {
   const intakeMode = formData.get('intake_mode') || 'analysis_queue';
   const targetBucket = formData.get('target_bucket');
   if (!uploadedFile || typeof uploadedFile.arrayBuffer !== 'function') {
-    throw Object.assign(new Error('没有收到文件。请先选择一个 Codex 导出文件。'), { status: 400 });
+    throw Object.assign(new Error('没有收到文件。请先选择一个文件。'), { status: 400 });
   }
-      if (!['codex_conversation', 'codex_task_output', 'codex_project_file', 'codex_skill', 'codex_mcp_config', 'codex_project_instruction'].includes(sourceKind)) {
+      if (!['codex_conversation', 'codex_task_output', 'codex_project_file', 'codex_skill', 'codex_mcp_config', 'codex_project_instruction', 'other'].includes(sourceKind)) {
     throw Object.assign(new Error('请选择资料类型。'), { status: 400 });
   }
   if (uploadedFile.size > maximumUploadBytes) {
@@ -2199,7 +2785,7 @@ async function importFileCore(formData, operationId) {
     title: uploadedFile.name,
     source: {
       source_id: sourceId,
-      source_system: 'codex',
+      source_system: sourceKind === 'other' ? 'manual_upload' : 'codex',
       source_object_type: sourceKind,
       submitted_by: 'local_user',
       permission_ref: 'user_selected_file',
@@ -2376,7 +2962,7 @@ const server = createServer(async (request, response) => {
       return jsonResponse(response, 200, { version: appVersion, windows: process.env.AI_BRAIN_DISTRIBUTION === 'windows' });
     }
     if (request.method === 'GET' && url.pathname === '/api/health') {
-      const schema = !pool ? 'offline' : await Promise.all([ensureDeletionSchema(), ensureAssociationSchema()])
+      const schema = !pool ? 'offline' : await Promise.all([ensureDeletionSchema(), ensureAssociationSchema(), ensureStructuredRelationsSchema()])
         .then(() => 'ready', () => 'error');
       const [fileParser, mediaProcessing, analysisAgent] = await Promise.all([
         getFileParserStatus(),
@@ -2504,6 +3090,28 @@ const server = createServer(async (request, response) => {
       return;
     }
 
+    if (request.method === 'POST' && url.pathname === '/api/analysis-agent/conversation-selection') {
+      const body = await readRequestJson(request);
+      if (!Array.isArray(body.selections) || body.selections.length < 1 || body.selections.length > 20) {
+        jsonResponse(response, 400, { error: '请选择 1 到 20 个会话记录中的问答内容。' });
+        return;
+      }
+      const validSelections = body.selections.every((selection) => selection
+        && typeof selection.data_id === 'string' && /^mat_[a-f0-9-]+$/i.test(selection.data_id)
+        && Array.isArray(selection.messages) && selection.messages.length > 0
+        && selection.messages.every((message) => Number.isInteger(message.turn_number) && message.turn_number > 0
+          && Array.isArray(message.roles) && message.roles.length > 0
+          && message.roles.every((role) => role === 'user' || role === 'assistant')));
+      if (!validSelections) {
+        jsonResponse(response, 400, { error: '所选轮次或消息格式无效，请刷新会话后重试。' });
+        return;
+      }
+      const { result, completion } = await startConversationMessageAnalysis(body.selections);
+      completion.catch((error) => { result.error = error.message || '所选会话分析中断。'; });
+      jsonResponse(response, 202, { result });
+      return;
+    }
+
     if (request.method === 'POST' && url.pathname === '/api/analysis-agent/run') {
       const body = await readRequestJson(request);
       if (body.automatic_mode !== undefined) {
@@ -2519,10 +3127,29 @@ const server = createServer(async (request, response) => {
         jsonResponse(response, 202, { result });
         return;
       }
+      if (body.manual_selection !== undefined && typeof body.manual_selection !== 'boolean') {
+        jsonResponse(response, 400, { error: '手动分析选择标记无效。' });
+        return;
+      }
       if (body.data_ids !== undefined && (!Array.isArray(body.data_ids)
         || body.data_ids.length === 0
         || body.data_ids.some((dataId) => typeof dataId !== 'string' || !dataId.trim()))) {
         jsonResponse(response, 400, { error: '请至少选择一份有效的待处理资料。' });
+        return;
+      }
+      if (body.manual_selection === true && !Array.isArray(body.data_ids)) {
+        jsonResponse(response, 400, { error: '请先选择要送入分析队列的会话。' });
+        return;
+      }
+      if (body.manual_selection === true) {
+        if (body.automatic_mode !== undefined || body.limit !== undefined || new Set(body.data_ids).size !== body.data_ids.length) {
+          jsonResponse(response, 400, { error: '手动会话选择需要不重复的资料编号。' });
+          return;
+        }
+        await markManualConversationAnalysisRequested(body.data_ids);
+        const { result, completion } = await startAnalysisBatch({ dataIds: body.data_ids, includeCompleted: true });
+        completion.catch((error) => { result.error = error.message || '手动会话分析中断。'; });
+        jsonResponse(response, 202, { result });
         return;
       }
       const { completion } = await startAnalysisBatch({ limit: body.limit, dataIds: body.data_ids });
@@ -2635,9 +3262,20 @@ const server = createServer(async (request, response) => {
       return;
     }
 
+    if (request.method === 'POST' && url.pathname === '/api/codex-sync/stop') {
+      if (!codexCollectionRunning) {
+        jsonResponse(response, 409, { error: '当前没有正在运行的 Codex 采集任务。', status: codexSyncStatus() });
+        return;
+      }
+      codexCollectionStopRequested = true;
+      await advanceOperationLog(codexCollectionOperationId, { message: '已请求停止采集，正在完成当前文件并安全退出。', current: '', tone: 'info' });
+      jsonResponse(response, 202, { stopping: true, status: codexSyncStatus() });
+      return;
+    }
+
     if (request.method === 'POST' && url.pathname === '/api/codex-sync/run') {
       const body = await readRequestJson(request);
-      const result = await runCodexCollection({ startDate: body.start_date, endDate: body.end_date });
+      const result = await runCodexCollection({ startDate: body.start_date, endDate: body.end_date, includeWorkspaceScan: body.include_workspace_scan !== false });
       jsonResponse(response, 200, { result, status: codexSyncStatus() });
       return;
     }
@@ -2685,7 +3323,7 @@ const server = createServer(async (request, response) => {
         jsonResponse(response, 503, { error: '本机数据库尚未就绪。' });
         return;
       }
-      if (bucket === 'information' && !['all', 'codex_conversation', 'codex_task_output', 'codex_project_file', 'codex_skill', 'codex_mcp_config', 'codex_project_instruction'].includes(kind)) {
+      if (bucket === 'information' && !['all', 'codex_conversation', 'codex_task_output', 'codex_project_file', 'codex_skill', 'codex_mcp_config', 'codex_project_instruction', 'other'].includes(kind)) {
         jsonResponse(response, 400, { error: '选择的来源类型无效。' });
         return;
       }
@@ -2757,6 +3395,32 @@ const server = createServer(async (request, response) => {
         }
         return;
       }
+    }
+    if (request.method === 'GET' && url.pathname === '/api/library/relation-sources') {
+      jsonResponse(response, 200, { items: await listLibraryRelationSources() });
+      return;
+    }
+    const relationMatch = url.pathname.match(/^\/api\/library\/(knowledge|tool|cognition)\/relations(?:\/([^/]+))?$/);
+    if (relationMatch && ['POST','PATCH'].includes(request.method)) {
+      if (!request.headers['content-type']?.startsWith('application/json') ||
+          request.headers['sec-fetch-site'] === 'cross-site' ||
+          (request.headers.origin && !['http://127.0.0.1:' + port,'http://localhost:' + port].includes(request.headers.origin))) {
+        jsonResponse(response, 403, { error: '请从本机 AI Brain 页面操作。' });
+        return;
+      }
+      const body = await readRequestJson(request);
+      if (request.method === 'POST' && !relationMatch[2]) {
+        const item = await createLibraryRelation(relationMatch[1], body);
+        jsonResponse(response, 201, { item });
+        return;
+      }
+      if (request.method === 'PATCH' && relationMatch[2]) {
+        const item = await updateLibraryRelation(relationMatch[1], decodeURIComponent(relationMatch[2]), body);
+        jsonResponse(response, 200, { item });
+        return;
+      }
+      jsonResponse(response, 405, { error: '当前关系操作不受支持。' });
+      return;
     }
     const graphMatch = url.pathname.match(/^\/api\/library\/(knowledge|tool|cognition)\/graph$/);
     if (request.method === 'GET' && graphMatch) {
@@ -2941,8 +3605,14 @@ const server = createServer(async (request, response) => {
 });
 
 await initializeCodexSync();
-await ensureDeletionSchema().catch(error => console.warn('数据库暂未完成初始化，将在重连时重试。', error.message));
+await Promise.all([ensureDeletionSchema(), ensureStructuredRelationsSchema()]).catch(error => console.warn('数据库暂未完成初始化，将在重连时重试。', error.message));
 
+try {
+  const screened = await backfillCodexAnalysisScreening();
+  if (screened) console.log('Applied Codex analysis screening to ' + screened + ' existing records.');
+} catch (error) {
+  console.warn('Codex analysis screening backfill deferred:', error.message);
+}
 void refreshLegacyCodexSessionTitles().catch(error => console.warn('Codex session title refresh failed:', error.message));
 
 server.listen(port, process.env.HOST || '0.0.0.0', () => {
@@ -2953,7 +3623,7 @@ server.listen(port, process.env.HOST || '0.0.0.0', () => {
 
 const codexSyncTimer = setInterval(() => {
   if (!codexSyncSettings.auto_enabled || codexSyncRunning || analysisRunRunning) return;
-  runCodexCollection({ automatic: true }).catch((error) => {
+  runCodexCollection({ automatic: true, includeWorkspaceScan: false }).catch((error) => {
     console.error(`Codex automatic collection failed: ${error.message}`);
   });
 }, codexPollIntervalMs);

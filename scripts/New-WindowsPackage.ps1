@@ -52,7 +52,8 @@ try {
         'Dockerfile','.dockerignore','package.json','package-lock.json','scripts/ensure-embedding-model.mjs',
         'database/Dockerfile','database/pgvector-v0.8.7.tar.gz','database/init/001_core_schema.sql',
         'database/init/002_agent_analysis.sql','database/init/003_analysis_segment_progress.sql','database/init/004_cognition_extraction.sql',
-        'server.mjs','database.mjs','bulk-delete.mjs','analysis-agent-client.mjs','codex-file-sources.mjs','codex-session.mjs','session-view.mjs',
+        'database/init/005_structured_relations.sql',
+        'server.mjs','database.mjs','bulk-delete.mjs','analysis-agent-client.mjs','codex-analysis-screen.mjs','codex-file-sources.mjs','codex-session.mjs','session-view.mjs',
         'operation-log.mjs','conversation-analysis.mjs','library-intent.mjs',
         'cognition-workflow.mjs','embedding.mjs','entry-fields.mjs','file-parser-client.mjs','model-providers.mjs',
         'agent-bridge.mjs','agent-tasks.mjs','agent-tools.mjs','recap-workflow.mjs','think-chat.mjs','think-data.mjs','think-model.mjs',
@@ -106,7 +107,11 @@ try {
     $brain.environment.PORT = '${BRAIN_PORT}'
     $brain.healthcheck.test[-1] = $brain.healthcheck.test[-1].Replace(':4173/', ':${BRAIN_PORT}/')
     $services.'image-ocr'.ports = @('127.0.0.1:${BRAIN_OCR_PORT}:4175')
+    foreach ($variable in 'AI_INFRA_DATA_DIR','MOTIONHARNESS_WORKSPACE_DIR','VIDEO_WORKSPACE_DIR','Y_PLAN_WORKSPACE_DIR') {
+        $brain.environment.Remove($variable)
+    }
     $brain.environment.AI_BRAIN_CODEX_WORKSPACES = '/projects|/data/智库工作区'
+    $brain.environment.AI_BRAIN_CODEX_WORKSPACE_MAP = '${BRAIN_WORKSPACE_MAP:-}'
     $brain.volumes = @(
         @{type='bind';source='${AI_INFRA_DATA_DIR}';target='/data'},
         @{type='bind';source='${BRAIN_CODEX_PATH}';target='/codex';read_only=$true},

@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createServer } from 'node:net';
+import { availablePort } from '../test-support/available-port.mjs';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 
@@ -17,22 +17,11 @@ const pdfFixture = Buffer.from(
   'base64',
 );
 
-async function availablePort() {
-  const probe = createServer();
-  await new Promise((resolve, reject) => {
-    probe.once('error', reject);
-    probe.listen(0, '127.0.0.1', resolve);
-  });
-  const { port } = probe.address();
-  await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
-  return port;
-}
-
 test('local import is persisted to PostgreSQL and returned from database search', {
   skip: !databaseUrl && 'Set DATABASE_URL to run the database integration check',
 }, async (context) => {
   const dataRoot = await mkdtemp(join(tmpdir(), 'ai-brain-db-flow-'));
-  const port = 47000 + Math.floor(Math.random() * 1000);
+  const port = await availablePort();
   const application = spawn(process.execPath, [join(appDirectory, 'server.mjs')], {
     cwd: appDirectory,
     env: { ...process.env, AI_INFRA_DATA_ROOT: dataRoot, PORT: String(port) },
@@ -182,7 +171,7 @@ test('Codex session updates advance the current database version and searchable 
   const workspace = await mkdtemp(join(tmpdir(), 'codex-db-workspace-'));
   const sessionPath = join(codexHome, 'sessions', '2026', '12', '01', 'rollout-db-test.jsonl');
   const outputPath = join(workspace, 'database-task-report.md');
-  const port = 48000 + Math.floor(Math.random() * 1000);
+  const port = await availablePort();
   await mkdir(join(codexHome, 'sessions', '2026', '12', '01'), { recursive: true });
   await writeFile(outputPath, '# Database task report\nThis output is associated with a Codex session.');
   const now = Date.now();
@@ -263,6 +252,9 @@ test('Codex session updates advance the current database version and searchable 
   const artifactRecord = sidecarRecords.find((record) => record.source.source_object_type === 'codex_task_output');
   assert.ok(syncedRecord);
   assert.ok(artifactRecord);
+  const { listPendingAnalysisDataIds } = await import('../database.mjs');
+  assert.deepEqual(await listPendingAnalysisDataIds(2, testDataIds), [],
+    'automatically collected sessions and outputs without approval stay out of the queue');
   const byWorkspace = await fetch(`${serviceUrl}/api/items?kind=codex_conversation&q=${encodeURIComponent(workspace)}`);
   assert.equal(byWorkspace.status, 200);
   assert.ok((await byWorkspace.json()).items.some(item => item.data_id === syncedRecord.data_id));
@@ -273,7 +265,7 @@ test('Codex session updates advance the current database version and searchable 
   assert.equal(updatedResponse.status, 200);
   assert.equal((await updatedResponse.json()).result.updated, 1);
 
-  const currentData = await database.query(
+  const readCurrentVersion = () => database.query(
     `SELECT m.current_version, count(s.chunk_id)::integer AS current_chunk_count,
             max(vector_dims(s.embedding)) AS vector_dimensions, max(s.embedding_model) AS embedding_model
        FROM metadata_main m
@@ -282,6 +274,13 @@ test('Codex session updates advance the current database version and searchable 
       GROUP BY m.data_id, m.current_version`,
     [syncedRecord.data_id],
   );
+  // Collection returns as soon as the record is stored. Indexing continues in the background.
+  const deadline = Date.now() + 30_000;
+  let currentData = await readCurrentVersion();
+  while (currentData.rows[0]?.vector_dimensions == null && Date.now() < deadline) {
+    await delay(100);
+    currentData = await readCurrentVersion();
+  }
   assert.equal(currentData.rows[0].current_version, 2);
   assert.ok(currentData.rows[0].current_chunk_count > 0);
   assert.equal(currentData.rows[0].vector_dimensions, 1024);

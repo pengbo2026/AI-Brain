@@ -6,15 +6,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { availablePort } from '../test-support/available-port.mjs';
 
 const appDirectory = fileURLToPath(new URL('..', import.meta.url));
 
 test('manual Codex import keeps original, source trace, and searchable text', async (context) => {
   const dataRoot = await mkdtemp(join(tmpdir(), 'ai-brain-import-'));
-  const port = 45000 + Math.floor(Math.random() * 1000);
+  const port = await availablePort();
   const processHandle = spawn(process.execPath, [join(appDirectory, 'server.mjs')], {
     cwd: appDirectory,
-    env: { ...process.env, AI_INFRA_DATA_ROOT: dataRoot, PORT: String(port) },
+    env: { ...process.env, AI_INFRA_DATA_ROOT: dataRoot, PORT: String(port), DATABASE_URL: '' },
     stdio: 'ignore',
   });
 
@@ -80,13 +81,15 @@ test('manual Codex import keeps original, source trace, and searchable text', as
   assert.equal(duplicate.source.source_object_type, 'codex_task_output');
   assert.equal(duplicate.file_ref, imported.file_ref);
 
-  for (const sourceKind of ['codex_project_file', 'codex_skill', 'codex_mcp_config', 'codex_project_instruction']) {
+  for (const sourceKind of ['codex_project_file', 'codex_skill', 'codex_mcp_config', 'codex_project_instruction', 'other']) {
     const sourceForm = new FormData();
     sourceForm.set('file', new Blob(['# Selected Codex source file']), `${sourceKind}.md`);
     sourceForm.set('source_kind', sourceKind);
     const sourceResponse = await fetch(`${baseUrl}/api/import`, { method: 'POST', body: sourceForm });
     assert.equal(sourceResponse.status, 201);
-    assert.equal((await sourceResponse.json()).item.source.source_object_type, sourceKind);
+    const sourceItem = (await sourceResponse.json()).item;
+    assert.equal(sourceItem.source.source_object_type, sourceKind);
+    if (sourceKind === 'other') assert.equal(sourceItem.source.source_system, 'manual_upload');
   }
 
   const targetedForm = new FormData();
@@ -105,7 +108,7 @@ test('manual Codex import keeps original, source trace, and searchable text', as
   });
 
   const sidecarFiles = await readdir(join(dataRoot, '_管理', 'import_records'));
-  assert.equal(sidecarFiles.length, 7);
+  assert.equal(sidecarFiles.length, 8);
   const sidecarRecords = await Promise.all(sidecarFiles.map((fileName) => readFile(join(dataRoot, '_管理', 'import_records', fileName), 'utf8').then(JSON.parse)));
   assert.ok(sidecarRecords.some((sidecar) => [imported.trace_id, duplicate.trace_id].includes(sidecar.trace_id)));
   const originalFiles = await readdir(join(dataRoot, '01_信息库', '原件', 'codex'), { recursive: true, withFileTypes: true });
@@ -115,10 +118,10 @@ test('manual Codex import keeps original, source trace, and searchable text', as
 
 test('unsupported binary input is retained and clearly marked', async (context) => {
   const dataRoot = await mkdtemp(join(tmpdir(), 'ai-brain-binary-'));
-  const port = 46000 + Math.floor(Math.random() * 1000);
+  const port = await availablePort();
   const processHandle = spawn(process.execPath, [join(appDirectory, 'server.mjs')], {
     cwd: appDirectory,
-    env: { ...process.env, AI_INFRA_DATA_ROOT: dataRoot, PORT: String(port) },
+    env: { ...process.env, AI_INFRA_DATA_ROOT: dataRoot, PORT: String(port), DATABASE_URL: '' },
     stdio: 'ignore',
   });
 

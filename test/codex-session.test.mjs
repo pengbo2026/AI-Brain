@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { listCodexSessionFiles, parseCodexSession } from '../codex-session.mjs';
+import { zstdCompress } from 'node:zlib';
+import { decompressCodexSessionBytes, listCodexSessionFiles, mergeCodexSessions, parseCodexSession } from '../codex-session.mjs';
 import { analysisChunksForConversation, createConversationSummaryInput } from '../conversation-analysis.mjs';
 import { codexObjectTypeForFile, listWorkspaceFiles, redactSensitiveText } from '../codex-file-sources.mjs';
 import { mediaProcessingSupports } from '../file-parser-client.mjs';
@@ -31,6 +32,65 @@ test('Codex session parsing keeps user prompts and completed final answers', () 
   assert.match(parsed.extractedText.slice(parsed.turns[0].start, parsed.turns[0].end), /如何导入 Codex 会话[\s\S]*可以通过本机文件采集/);
 });
 
+test('Codex session continuations merge into one logical conversation and internal rollouts are marked', () => {
+  const makeSource = (records) => records.map((record) => JSON.stringify(record)).join('\n');
+  const first = parseCodexSession(makeSource([
+    { type: 'session_meta', payload: { session_id: 'logical-session', timestamp: '2026-12-23T08:00:00Z', cwd: 'D:\\project', thread_source: 'user' } },
+    { type: 'response_item', ordinal: 1, timestamp: '2026-12-23T08:01:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '第一轮问题' }] } },
+    { type: 'response_item', ordinal: 2, timestamp: '2026-12-23T08:02:00Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', status: 'completed', content: [{ type: 'output_text', text: '第一轮回答' }] } },
+  ]));
+  const continuation = parseCodexSession(makeSource([
+    { type: 'session_meta', payload: { session_id: 'logical-session', forked_from_id: 'logical-session', forked_from_ordinal_exclusive: 2, timestamp: '2026-12-23T08:03:00Z', cwd: 'D:\\project', thread_source: 'user' } },
+    { type: 'response_item', ordinal: 3, timestamp: '2026-12-23T08:04:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '第二轮问题' }] } },
+    { type: 'response_item', ordinal: 4, timestamp: '2026-12-23T08:05:00Z', payload: { type: 'message', role: 'assistant', phase: 'final_answer', status: 'completed', content: [{ type: 'output_text', text: '第二轮回答' }] } },
+  ]));
+  const merged = mergeCodexSessions([first, continuation]);
+  assert.equal(merged.sessionId, 'logical-session');
+  assert.equal(merged.messages.length, 4);
+  assert.equal(merged.turns.length, 2);
+  assert.match(merged.extractedText, /第一轮问题[\s\S]*第二轮回答/);
+  assert.equal(merged.forkedFromId, 'logical-session');
+
+  const internal = parseCodexSession(makeSource([
+    { type: 'session_meta', payload: { session_id: 'internal-session', thread_source: 'subagent' } },
+    { type: 'response_item', ordinal: 1, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '内部任务' }] } },
+  ]));
+  assert.equal(internal.isInternal, true);
+  assert.match(internal.internalRole, /subagent/i);
+});
+test('Codex rollout merge deduplicates by timestamp and sorts continuation messages chronologically', () => {
+  const merged = mergeCodexSessions([
+    {
+      sessionId: 'same-logical-session',
+      createdAt: '2026-12-23T08:00:00Z',
+      lastActivityAt: '2026-12-23T08:02:00Z',
+      messages: [
+        { role: 'user', text: '第一轮问题', timestamp: '2026-12-23T08:01:00Z', ordinal: 10 },
+        { role: 'assistant', text: '第一轮回答', timestamp: '2026-12-23T08:02:00Z', ordinal: 11 },
+      ],
+    },
+    {
+      sessionId: 'same-logical-session',
+      lastActivityAt: '2026-12-23T08:04:00Z',
+      messages: [
+        { role: 'user', text: '第一轮问题', timestamp: '2026-12-23T08:01:00Z', ordinal: 1 },
+        { role: 'assistant', text: '第一轮回答', timestamp: '2026-12-23T08:02:00Z', ordinal: 2 },
+        { role: 'user', text: '第二轮问题', timestamp: '2026-12-23T08:03:00Z', ordinal: 3 },
+        { role: 'assistant', text: '第二轮回答', timestamp: '2026-12-23T08:04:00Z', ordinal: 4 },
+      ],
+    },
+  ]);
+
+  assert.equal(merged.messages.length, 4);
+  assert.deepEqual(merged.messages.map((message) => message.text), [
+    '第一轮问题',
+    '第一轮回答',
+    '第二轮问题',
+    '第二轮回答',
+  ]);
+  assert.equal(merged.turns.length, 2);
+  assert.equal(merged.lastActivityAt, '2026-12-23T08:04:00Z');
+});
 test('Codex session display title extracts the request after attachment metadata', () => {
   const withAttachments = [
     '# Files mentioned by the user:',
@@ -227,6 +287,25 @@ test('Codex session discovery includes active and archived JSONL files', async (
   assert.equal(files.find((file) => file.path === archivedPath).archived, true);
 });
 
+test('Codex session discovery includes compressed JSONL and can safely decompress it', async (context) => {
+  const codexHome = await mkdtemp(join(tmpdir(), 'codex-session-zstd-'));
+  context.after(() => rm(codexHome, { recursive: true, force: true }));
+  const compressedPath = join(codexHome, 'archived_sessions', 'compressed.jsonl.zst');
+  await mkdir(join(codexHome, 'archived_sessions'), { recursive: true });
+  const source = Buffer.from(JSON.stringify({ type: 'session_meta', payload: { session_id: 'compressed-session' } }) + '\n');
+  const compressed = await new Promise((resolve, reject) => zstdCompress(source, (error, output) => error ? reject(error) : resolve(output)));
+  await writeFile(compressedPath, compressed);
+
+  const files = await listCodexSessionFiles(codexHome);
+  assert.equal(files.length, 1);
+  assert.equal(files[0].compressed, true);
+  const decoded = await decompressCodexSessionBytes(compressed, source.length + 10);
+  assert.equal(decoded.tooLarge, false);
+  assert.equal(decoded.bytes.toString('utf8'), source.toString('utf8'));
+  const limited = await decompressCodexSessionBytes(compressed, 1);
+  assert.equal(limited.tooLarge, true);
+});
+
 test('Codex file source utilities classify and redact allowed workspace files', async (context) => {
   const workspace = await mkdtemp(join(tmpdir(), 'codex-workspace-scan-'));
   context.after(() => rm(workspace, { recursive: true, force: true }));
@@ -253,6 +332,25 @@ test('Codex file source utilities classify and redact allowed workspace files', 
   const redacted = redactSensitiveText('api_key = "sk-test-123456789012345678901234"\nOPENAI_API_KEY=do-not-store\nBearer abcdefghijklmnopqrstuvwxyz12345');
   assert.doesNotMatch(redacted, /sk-test|do-not-store|abcdefghijklmnopqrstuvwxyz12345/);
   assert.match(redacted, /\[已脱敏\]/);
+});
+
+test('workspace file scan reports progress and responds to stop requests', async (context) => {
+  const workspace = await mkdtemp(join(tmpdir(), 'codex-workspace-stop-'));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await writeFile(join(workspace, 'first.txt'), 'first');
+  await writeFile(join(workspace, 'second.txt'), 'second');
+
+  const progress = [];
+  const result = await listWorkspaceFiles(workspace, 30_000, {
+    progressEvery: 1,
+    shouldStop: () => progress.length > 0,
+    onProgress: async (count) => progress.push(count),
+  });
+
+  assert.deepEqual(progress, [1]);
+  assert.equal(result.files.length, 1);
+  assert.equal(result.stopped, true);
+  assert.equal(result.truncated, false);
 });
 
 test('media processing recognizes the configured image, audio, and video extensions', () => {

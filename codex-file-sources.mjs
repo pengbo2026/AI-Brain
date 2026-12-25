@@ -26,33 +26,41 @@ const excludedFileNames = new Set(['.env', '.env.local', '.env.production', 'cre
 const excludedExtensions = new Set(['.pem', '.key', '.p12', '.pfx', '.kdbx', '.sqlite', '.sqlite3', '.db']);
 const secretKeyPattern = /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|secret|authorization|client[_-]?secret|\bkey)/i;
 
-async function visitDirectory(directory, output, limit) {
-  if (output.length >= limit) return;
+async function visitDirectory(directory, output, limit, options, progress) {
+  if (options.shouldStop?.()) return true;
+  if (output.length >= limit) return false;
+
   let entries;
   try {
     entries = await readdir(directory, { withFileTypes: true });
   } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'EACCES' || error.code === 'EPERM') return;
+    if (error.code === 'ENOENT' || error.code === 'EACCES' || error.code === 'EPERM') return false;
     throw error;
   }
 
   for (const entry of entries) {
-    if (output.length >= limit) return;
-    if (entry.isSymbolicLink()) continue;
+    if (options.shouldStop?.()) return true;
+    if (output.length >= limit) return false;
     const path = join(directory, entry.name);
     if (entry.isDirectory()) {
       if (ignoredDirectories.has(entry.name.toLowerCase())) continue;
-      await visitDirectory(path, output, limit);
+      const stopped = await visitDirectory(path, output, limit, options, progress);
+      if (stopped) return true;
       continue;
     }
     if (!entry.isFile() || isSensitiveFile(path)) continue;
     try {
       const details = await stat(path);
       output.push({ path, size: details.size, modifiedAt: details.mtime, modifiedAtMs: details.mtimeMs, createdAt: details.birthtime });
+      progress.count += 1;
+      if (options.onProgress && progress.count % options.progressEvery === 0) {
+        await options.onProgress(progress.count);
+      }
     } catch {
       // Files can be moved or removed while Codex is working in the folder.
     }
   }
+  return false;
 }
 
 function isSensitiveFile(path) {
@@ -89,10 +97,15 @@ export function redactSensitiveText(sourceText) {
   return redacted;
 }
 
-export async function listWorkspaceFiles(root, limit = 30_000) {
+export async function listWorkspaceFiles(root, limit = 30_000, options = {}) {
   const files = [];
-  await visitDirectory(resolve(root), files, limit);
-  return { files, truncated: files.length >= limit };
+  const normalizedOptions = {
+    shouldStop: options.shouldStop,
+    onProgress: options.onProgress,
+    progressEvery: Math.max(1, Number(options.progressEvery) || 1_000),
+  };
+  const stopped = await visitDirectory(resolve(root), files, limit, normalizedOptions, { count: 0 });
+  return { files, truncated: !stopped && files.length >= limit, stopped };
 }
 
 export async function listCodexToolConfigFiles(codexHome, workspaceRoots) {

@@ -144,12 +144,23 @@ function exportSession(group, records) {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
-function buildTurn(turn, index, copy) {
+function messageChoice(record, turn, role, onChange) {
+  const label = el('label', 'session-message-pick');
+  const input = el('input', 'session-message-check');
+  input.type = 'checkbox';
+  input.setAttribute('aria-label', '选择第 ' + turn.number + ' 轮' + (role === 'user' ? '提问' : '回答') + '送入分析');
+  input.addEventListener('change', () => onChange({ data_id: record.data_id, turn_number: turn.number, role }, input.checked));
+  label.append(input, role === 'user' ? '提问' : '回答');
+  return { label, input };
+}
+
+function buildTurn(record, turn, index, copy, onMessageChange) {
   const section = el('article', 'session-turn');
-  section.setAttribute('aria-label', `第 ${index + 1} 轮`);
+  section.setAttribute('aria-label', '第 ' + turn.number + ' 轮');
   const user = el('div', 'session-user');
   const userInfo = el('div', 'session-speaker');
-  userInfo.append(button('复制提问', 'copy', () => copy(turn.user)), el('time', '', stamp(turn.userTime, true) || `第 ${index + 1} 轮`));
+  const userPick = messageChoice(record, turn, 'user', onMessageChange);
+  userInfo.append(userPick.label, button('复制提问', 'copy', () => copy(turn.user)), el('time', '', stamp(turn.userTime, true) || '第 ' + turn.number + ' 轮'));
   user.append(userInfo, el('div', 'session-question', turn.question || turn.user));
   if (turn.files?.length) {
     const files = el('div', 'session-attachments');
@@ -173,7 +184,10 @@ function buildTurn(turn, index, copy) {
   heading.append(emblem, el('strong', '', 'Codex'));
   if (stamp(turn.answerTime)) heading.append(el('time', '', stamp(turn.answerTime, true)));
   if (turn.model) heading.append(el('span', '', turn.model));
-  if (turn.answer) heading.append(button('复制回答', 'copy', () => copy(turn.answer)));
+  if (turn.answer) {
+    const answerPick = messageChoice(record, turn, 'assistant', onMessageChange);
+    heading.append(answerPick.label, button('复制回答', 'copy', () => copy(turn.answer)));
+  }
   assistant.append(heading);
   if (turn.tools?.length) {
     const activity = el('details', 'session-activity');
@@ -181,13 +195,13 @@ function buildTurn(turn, index, copy) {
     const summary = '执行过程 · ' + turn.tools.length + ' 次工具调用' + (duration > 0 ? ' · ' + formatDuration(duration) : '');
     activity.append(el('summary', '', summary));
     const counts = new Map();
-    for (const tool of turn.tools) counts.set(tool, (counts.get(tool) || 0) + 1);
-    for (const [name, count] of counts) activity.append(el('span', '', `${name} × ${count}`));
+    for (const name of turn.tools) counts.set(name, (counts.get(name) || 0) + 1);
+    for (const [name, count] of counts) activity.append(el('span', '', name + ' × ' + count));
     assistant.append(activity);
   }
   if (turn.changes?.length) {
     const changes = el('div', 'session-changes');
-    changes.append(el('strong', '', `第 ${index + 1} 轮 · 文件改动`));
+    changes.append(el('strong', '', '第 ' + turn.number + ' 轮 · 文件改动'));
     for (const change of turn.changes) {
       const line = el('div');
       line.append(el('span', '', change.type), el('code', '', change.path));
@@ -344,14 +358,90 @@ export function createSessionBrowser({ panel, list, selection, park }) {
     menu.querySelector('button')?.focus({ preventScroll: true });
   }
 
+  let visibleSessionDataIds = new Set();
+  let listActionButton;
+  let listActionSummary;
+
+  function syncListAnalysisAction() {
+    if (!listActionButton || !listActionSummary) return;
+    const selectedCount = [...selection.selected].filter((dataId) => visibleSessionDataIds.has(dataId)).length;
+    listActionSummary.textContent = selectedCount ? '已选 ' + selectedCount + ' 个会话记录' : '可选择单个会话或项目内全部会话';
+    listActionButton.disabled = selectedCount === 0;
+    listActionButton.textContent = selectedCount ? '送入分析队列 · ' + selectedCount : '送入分析队列';
+  }
+
+  list.addEventListener('change', (event) => {
+    if (event.target.matches('.bulk-check')) syncListAnalysisAction();
+  });
+
+  async function queueWholeSession(records, title) {
+    const dataIds = [...new Set(records.map((record) => record.data_id).filter(Boolean))];
+    if (!dataIds.length) return false;
+    let submitted = false;
+    try {
+      const response = await fetch('/api/analysis-agent/run', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ data_ids: dataIds, manual_selection: true }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || '会话未能送入分析队列。');
+      selection.toggle(dataIds, false);
+      notice.textContent = '已将“' + title + '”送入知识、工具与认知线索分析队列';
+      document.dispatchEvent(new Event('workflow-changed'));
+      submitted = true;
+    } catch (error) {
+      notice.textContent = error.message;
+    }
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { notice.textContent = ''; }, 4500);
+    return submitted;
+  }
+
   function showList(groups, all, order) {
     list.replaceChildren();
+    visibleSessionDataIds = new Set(all.flatMap((group) => group.items.map((item) => item.data_id)));
+    const actionBar = el('div', 'session-analysis-toolbar');
+    const actionIntro = el('div', 'session-analysis-copy');
+    actionIntro.append(el('strong', '', '自主送入分析'), el('span', '', '明确认可或提炼 Skill / 工作流的会话自动分析；其他会话与产物留库，可手动勾选'));
+    listActionSummary = el('span', 'session-analysis-count');
+    listActionButton = button('送入分析队列', 'spark', async () => {
+      const ids = [...selection.selected].filter((dataId) => visibleSessionDataIds.has(dataId));
+      if (!ids.length) return;
+      listActionButton.disabled = true;
+      try {
+        const response = await fetch('/api/analysis-agent/run', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data_ids: ids, manual_selection: true }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '会话未能送入分析队列。');
+        selection.toggle(ids, false);
+        notice.textContent = '已送入 ' + ids.length + ' 个会话记录，分析会在后台继续';
+        document.dispatchEvent(new Event('workflow-changed'));
+      } catch (error) {
+        notice.textContent = error.message;
+      } finally {
+        clearTimeout(noticeTimer);
+        noticeTimer = setTimeout(() => { notice.textContent = ''; }, 4500);
+        syncListAnalysisAction();
+      }
+    }, 'session-analysis-submit');
+    actionBar.append(actionIntro, listActionSummary, listActionButton);
+    list.append(actionBar);
+    syncListAnalysisAction();
+
     let previous = '';
     for (const group of groups) {
       const key = order === 'project' ? group.workspace : period(group.latest);
       if (previous !== key) {
         const header = el('h3', 'session-group', key);
-        if (order === 'project') header.prepend(icon('folder'));
+        if (order === 'project') {
+          const projectItems = all.filter((candidate) => candidate.workspace === group.workspace).flatMap((candidate) => candidate.items);
+          header.append(selection.checkbox(projectItems, projectLabel(group) + ' 项目下全部会话'));
+          header.prepend(icon('folder'));
+        }
         list.append(header);
         previous = key;
       }
@@ -364,8 +454,9 @@ export function createSessionBrowser({ panel, list, selection, park }) {
       openEntry.setAttribute('aria-label', '打开会话 ' + group.title);
       const title = el('span', 'session-entry-title');
       title.append(el('strong', '', group.title));
-      if (group.items.length > 1) title.append(el('span', '', `（${group.items.length} 段）`));
+      if (group.items.length > 1) title.append(el('span', '', '（' + group.items.length + ' 段）'));
       if (group.items.some(item => item.source?.archived)) title.append(el('span', 'session-tag', '已归档'));
+      if (group.items.some(item => item.source?.analysis_eligibility === 'manual_only')) title.append(el('span', 'session-analysis-tag', '手动选择分析'));
       const second = el('span', 'session-entry-preview');
       const folder = el('span', 'session-folder', projectLabel(group));
       folder.title = group.workspace;
@@ -373,7 +464,7 @@ export function createSessionBrowser({ panel, list, selection, park }) {
       second.append(folder);
       const latest = previewText(group);
       const label = group.items.at(-1).session_summary?.count ? '最后' : '摘要';
-      if (latest) second.append(el('span', 'session-excerpt', `· ${label}：${latest}`));
+      if (latest) second.append(el('span', 'session-excerpt', '· ' + label + '：' + latest));
       openEntry.append(title, second);
       openEntry.addEventListener('click', () => open(group, all));
       const locator = el('a', 'session-locator', '定位信息库');
@@ -387,7 +478,7 @@ export function createSessionBrowser({ panel, list, selection, park }) {
       const count = turnCount(group);
       const stats = el('div', 'session-row-stats');
       stats.append(date);
-      if (count) stats.append(el('small', '', `${count} 轮`));
+      if (count) stats.append(el('small', '', count + ' 轮'));
       const controls = el('div', 'session-row-actions');
       const command = resumeCommand(group);
       controls.append(command
@@ -468,6 +559,7 @@ export function createSessionBrowser({ panel, list, selection, park }) {
     previous.disabled = index <= 0;
     next.disabled = index < 0 || index + 1 >= all.length;
     nav.append(previous, next);
+    nav.append(button('整场送入分析', 'spark', () => queueWholeSession(group.items, group.title), 'session-primary'));
     const command = resumeCommand(group);
     if (command) {
       const resume = button('复制恢复命令', 'copy', () => copy(command, '已复制恢复命令'), 'session-primary');
@@ -505,6 +597,24 @@ export function createSessionBrowser({ panel, list, selection, park }) {
     const tools = el('div', 'session-actions');
     const subhead = el('div', 'session-subhead');
     subhead.append(metadata(group, records, turns), tools);
+    const selectionBar = el('div', 'session-message-toolbar');
+    const selectionInfo = el('div', 'session-message-summary', '勾选一轮中的提问或回答，再单独送入分析');
+    const messageInputs = [];
+    const selectedMessages = new Map();
+    const selectAllMessages = button('选择整场', null, () => {
+      for (const choice of messageInputs) {
+        choice.input.checked = true;
+        selectedMessages.set(choice.key, choice.message);
+      }
+      syncMessageSelection();
+    }, 'session-message-select-all');
+    const clearMessages = button('清空', null, () => {
+      for (const choice of messageInputs) choice.input.checked = false;
+      selectedMessages.clear();
+      syncMessageSelection();
+    });
+    const sendMessages = button('送入分析队列', 'spark', submitSelectedMessages, 'session-primary');
+    selectionBar.append(selectionInfo, selectAllMessages, clearMessages, sendMessages);
     const layout = el('div', 'session-layout');
     const main = el('div', 'session-main');
     const pane = el('div', 'session-stream');
@@ -533,6 +643,70 @@ export function createSessionBrowser({ panel, list, selection, park }) {
     main.append(pane, latest);
     layout.append(main, outline);
     const entries = [];
+    function messageKey(message) {
+      return message.data_id + ':' + message.turn_number + ':' + message.role;
+    }
+    function syncMessageSelection() {
+      const selectedCount = selectedMessages.size;
+      const availableCount = messageInputs.length;
+      selectionInfo.textContent = selectedCount
+        ? '已选 ' + selectedCount + ' 条消息 · 共 ' + availableCount + ' 条可选消息'
+        : '勾选一轮中的提问或回答，再单独送入分析';
+      sendMessages.disabled = selectedCount === 0;
+      clearMessages.disabled = selectedCount === 0;
+      selectAllMessages.disabled = selectedCount === availableCount;
+      sendMessages.textContent = selectedCount ? '送入分析队列 · ' + selectedCount : '送入分析队列';
+    }
+    function setMessageSelected(message, checked) {
+      const key = messageKey(message);
+      if (checked) selectedMessages.set(key, message);
+      else selectedMessages.delete(key);
+      syncMessageSelection();
+    }
+    async function submitSelectedMessages() {
+      if (!selectedMessages.size) return;
+      const picked = [...selectedMessages.values()];
+      if (picked.length === messageInputs.length) {
+        const submitted = await queueWholeSession(records, group.title);
+        if (submitted) {
+          for (const choice of messageInputs) choice.input.checked = false;
+          selectedMessages.clear();
+          syncMessageSelection();
+        }
+        return;
+      }
+      const byRecord = new Map();
+      for (const message of picked) {
+        const currentSelection = byRecord.get(message.data_id) || { data_id: message.data_id, messages: [] };
+        let turn = currentSelection.messages.find((entry) => entry.turn_number === message.turn_number);
+        if (!turn) {
+          turn = { turn_number: message.turn_number, roles: [] };
+          currentSelection.messages.push(turn);
+        }
+        turn.roles.push(message.role);
+        byRecord.set(message.data_id, currentSelection);
+      }
+      sendMessages.disabled = true;
+      try {
+        const response = await fetch('/api/analysis-agent/conversation-selection', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ selections: [...byRecord.values()] }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '所选问答未能送入分析。');
+        notice.textContent = '已送入 ' + picked.length + ' 条所选消息，分析会在后台继续';
+        document.dispatchEvent(new Event('workflow-changed'));
+        for (const choice of messageInputs) choice.input.checked = false;
+        selectedMessages.clear();
+      } catch (error) {
+        notice.textContent = error.message;
+      } finally {
+        clearTimeout(noticeTimer);
+        noticeTimer = setTimeout(() => { notice.textContent = ''; }, 4500);
+        syncMessageSelection();
+      }
+    }
     let current = -1;
     function highlight(index) {
       if (current === index) return;
@@ -567,13 +741,19 @@ export function createSessionBrowser({ panel, list, selection, park }) {
       }
       for (const turn of record.session.turns) {
         const index = entries.length;
-        const block = buildTurn(turn, index, copy);
+        const block = buildTurn(record, turn, index, copy, setMessageSelected);
         const item = buildIndex(turn, index, () => jump(index));
-        entries.push({ block, item, turn });
+        entries.push({ block, item, turn, record });
+        for (const role of turn.answer ? ['user', 'assistant'] : ['user']) {
+          const message = { data_id: record.data_id, turn_number: turn.number, role };
+          const input = block.querySelector('.session-message-check[aria-label="选择第 ' + turn.number + ' 轮' + (role === 'user' ? '提问' : '回答') + '送入分析"]');
+          if (input) messageInputs.push({ input, message, key: messageKey(message) });
+        }
         article.append(block);
         directory.append(item);
       }
     }
+    syncMessageSelection();
     const search = button('会话内查找', 'search', () => find.bar.hidden ? find.show() : find.close());
     find = createFindBar(pane, search);
     if (turns.length) {
@@ -593,7 +773,7 @@ export function createSessionBrowser({ panel, list, selection, park }) {
       tools.append(toggle, filters);
     }
     tools.append(button('导出对话 Markdown', 'upload', () => exportSession(group, records), 'session-download'), search);
-    loading.replaceWith(subhead, find.bar, layout);
+    loading.replaceWith(subhead, selectionBar, find.bar, layout);
     pane.addEventListener('scroll', syncScroll, { passive: true });
     const resize = new ResizeObserver(syncScroll);
     resize.observe(pane);

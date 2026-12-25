@@ -29,19 +29,34 @@ for(const b of [minus,plus,fit])b.type='button';zoombar.append(minus,zoomLabel,p
 stage.append(glow,toolbar,canvas,empty,tip,zoombar);
 const side=el('aside',null,'graph-side'),sideHead=el('header',null,'graph-side-head');
 const sideTitle=el('div',null,'graph-side-title');sideTitle.append(el('small','GRAPH INSPECTOR'),el('h3','全库概览'));
-const reset=el('button','总览','graph-reset');reset.type='button';sideHead.append(sideTitle,reset);
+const sideActions=el('div',null,'graph-side-actions');
+const addRelation=el('button','＋ 新建关系','graph-add-relation');addRelation.type='button';
+const reset=el('button','总览','graph-reset');reset.type='button';sideActions.append(addRelation,reset);sideHead.append(sideTitle,sideActions);
 const summary=el('p','正在计算关系…','graph-summary');
-const legend=el('div',null,'graph-legend');legend.append(el('span','来源关系','source'),el('span','语义关联','similarity'));
+const relationForm=el('form',null,'graph-relation-composer');relationForm.hidden=true;
+const relationFormHead=el('header',null,'graph-relation-form-head');
+const relationFormTitle=el('strong','新增结构关系');
+const relationCancel=el('button','收起','graph-relation-cancel');relationCancel.type='button';relationFormHead.append(relationFormTitle,relationCancel);
+const relationSubject=el('select'),relationType=el('select'),relationObject=el('select'),relationSource=el('select');
+const relationEvidence=el('textarea');relationEvidence.rows=3;relationEvidence.maxLength=4000;relationEvidence.placeholder='写明关系依据，或粘贴能支持这条关系的原文片段';
+const relationLocator=el('input');relationLocator.type='text';relationLocator.maxLength=1000;relationLocator.placeholder='原文位置（可选）';
+function relationField(labelText,control){const field=el('label',null,'graph-relation-field');field.append(el('span',labelText),control);return field;}
+const relationFormStatus=el('span',null,'graph-relation-form-status');relationFormStatus.setAttribute('role','status');
+const relationSave=el('button','保存关系','graph-relation-save');relationSave.type='submit';
+relationForm.append(relationFormHead,relationField('关系主体',relationSubject),relationField('关系类型',relationType),
+  relationField('关系对象',relationObject),relationField('依据资料（可选）',relationSource),
+  relationField('关系依据',relationEvidence),relationField('原文位置（可选）',relationLocator),relationFormStatus,relationSave);
+const legend=el('div',null,'graph-legend');legend.append(el('span','来源关系','source'),el('span','结构化关系','semantic'),el('span','语义相似','similarity'));
 const filter=el('input');filter.type='search';filter.placeholder='筛选条目';filter.setAttribute('aria-label','筛选条目列表');
 const listTitle=el('div',null,'graph-list-title');listTitle.append(el('span','条目列表'),el('small'));
 const list=el('div',null,'graph-list'),pager=el('footer',null,'graph-pager');
 const prev=el('button','上一页'),next=el('button','下一页');for(const b of [prev,next])b.type='button';pager.append(prev,next);
-side.append(sideHead,summary,legend,filter,listTitle,list,pager);main.append(stage,side);
+side.append(sideHead,summary,relationForm,legend,filter,listTitle,list,pager);main.append(stage,side);
 const live=el('p',null,'graph-live');live.setAttribute('role','status');live.setAttribute('aria-live','polite');
 modal.append(ambient,bar,main,live);document.body.append(modal);
 const s={nodes:[],edges:[],all:new Map(),points:new Map(),anchors:new Map(),vel:new Map(),width:1200,height:820,
   x:0,y:0,scale:1,frame:0,hover:null,drag:null,hubId:null,edgePaths:new Map(),running:false,dragged:null};
-let bucket='',offset=0,focus=null,version=0,data={nodes:[],edges:[],connections:[],total:0},debounce;
+let bucket='',offset=0,focus=null,version=0,data={nodes:[],edges:[],connections:[],total:0},debounce,relationSources=[],editingRelation=null;
 const pageSize=72,reduced=matchMedia('(prefers-reduced-motion: reduce)');
 function setZoom(value,anchor){
   const scale=Math.max(.45,Math.min(2.4,value));
@@ -56,20 +71,23 @@ function fitGraph(){
   s.x=r.width/2-(minX+maxX)/2*scale;s.y=r.height/2-(minY+maxY)/2*scale;setZoom(scale);
 }
 function adjacent(id){return s.edges.filter(e=>e.source===id||e.target===id);}
+function edgeKey(edge){return edge.id||edge.source+'\u0000'+edge.target+'\u0000'+edge.type;}
 function edgeDraw(){
   const active=s.hover||focus;
   if(s.edgePaths.size!==s.edges.length){
     edgesLayer.replaceChildren();s.edgePaths.clear();
     for(const edge of s.edges){
-      const key=edge.source+'\u0000'+edge.target+'\u0000'+edge.type;
+      const key=edgeKey(edge),classes=['graph-edge'];
+      classes.push(edge.type==='source'?'is-source':edge.type==='similarity'?'is-similarity':'is-semantic');
+      if(edge.type==='semantic')classes.push('status-'+edge.review_status);
       const line=svg('line',{'data-source':edge.source,'data-target':edge.target,
-        class:'graph-edge '+(edge.type==='source'?'is-source':'is-similarity')});
+        'data-edge-id':key,class:classes.join(' ')});
       const label=svg('title');label.textContent=edge.label||'关联';line.append(label);
       edgesLayer.append(line);s.edgePaths.set(key,line);
     }
   }
   for(const edge of s.edges){
-    const line=s.edgePaths.get(edge.source+'\u0000'+edge.target+'\u0000'+edge.type);
+    const line=s.edgePaths.get(edgeKey(edge));
     const a=s.points.get(edge.source),b=s.points.get(edge.target);if(!a||!b)continue;
     const lit=!active||((edge.source===active||edge.target===active));
     const dx=b.x-a.x,dy=b.y-a.y,length=Math.max(1,Math.hypot(dx,dy));
@@ -199,6 +217,68 @@ function dragMove(event){
 }
 function dragEnd(){const d=s.drag;if(!d)return;d.group.onpointermove=null;d.group.onpointerup=null;d.group.onpointercancel=null;
   s.drag={id:d.id,moved:d.moved};setTimeout(()=>{if(s.drag?.id===d.id)s.drag=null;},0);}
+const relationStatusLabels={candidate:'待审核',confirmed:'已确认',disputed:'有争议',rejected:'已拒绝'};
+const relationOriginLabels={manual:'人工建立',analysis_agent:'Agent 提议',import:'导入'};
+function relationOptionLabel(item){return (labels[item.bucket]||'资料')+' · '+item.title;}
+function setSelectOptions(select,items,placeholder,selectedValue=''){
+  select.replaceChildren();
+  const first=el('option',placeholder);first.value='';select.append(first);
+  for(const item of items){const option=el('option',relationOptionLabel(item));option.value=item.data_id;select.append(option);}
+  select.value=selectedValue;
+}
+function graphRelationNodes(){return [...new Map([...data.nodes,...(data.connections||[])].map(node=>[node.data_id,node])).values()];}
+async function loadRelationSources(){
+  if(relationSources.length)return;
+  try{const response=await fetch('/api/library/relation-sources');const payload=await response.json();
+    if(!response.ok)throw Error(payload.error||'来源资料暂时无法读取。');relationSources=payload.items||[];
+  }catch(error){relationFormStatus.textContent=error.message;}
+}
+async function openRelationForm(edge=null){
+  editingRelation=edge?{id:edge.id,updated_at:edge.updated_at}:null;
+  relationFormTitle.textContent=edge?'修改结构关系':'新增结构关系';
+  relationSave.textContent=edge?'保存修改':'保存关系';relationFormStatus.textContent='';
+  await loadRelationSources();
+  const subjects=graphRelationNodes().filter(node=>node.bucket===bucket);
+  const allNodes=graphRelationNodes();
+  const relationTypes=Object.entries(data.relation_types||{});
+  relationType.replaceChildren();
+  for(const [value,label] of relationTypes){const option=el('option',label);option.value=value;relationType.append(option);}
+  setSelectOptions(relationSubject,subjects,'选择关系主体',edge?.source||focus||subjects[0]?.data_id||'');
+  relationSubject.disabled=Boolean(edge);
+  const currentSubject=relationSubject.value;
+  setSelectOptions(relationObject,allNodes.filter(node=>node.data_id!==currentSubject),'选择关系对象',edge?.target||'');
+  setSelectOptions(relationSource,relationSources.map(item=>({...item,bucket:'information'})),'不关联具体来源',edge?.evidence_data_id||'');
+  relationType.value=edge?Object.keys(data.relation_types||{}).find(key=>(data.relation_types||{})[key]===edge.label)||'related_to':'related_to';
+  relationEvidence.value=edge?.evidence_text||'';relationLocator.value=edge?.source_locator||'';
+  relationForm.hidden=false;relationEvidence.focus();
+}
+function closeRelationForm(){relationForm.hidden=true;editingRelation=null;relationFormStatus.textContent='';}
+async function saveLibraryRelation(event){
+  event.preventDefault();
+  const subjectDataId=relationSubject.value,objectDataId=relationObject.value;
+  if(!subjectDataId||!objectDataId){relationFormStatus.textContent='请先选择关系主体和关系对象。';return;}
+  relationSave.disabled=true;relationFormStatus.textContent='正在保存关系…';
+  const body={subject_data_id:subjectDataId,object_data_id:objectDataId,relation_type:relationType.value,
+    evidence_data_id:relationSource.value||null,evidence_text:relationEvidence.value,source_locator:relationLocator.value};
+  const editing=editingRelation;
+  try{
+    const response=await fetch('/api/library/'+bucket+'/relations'+(editing?'/'+encodeURIComponent(editing.id):''),{
+      method:editing?'PATCH':'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify(editing?{...body,action:'edit',updated_at:editing.updated_at}:body)});
+    const payload=await response.json();if(!response.ok)throw Error(payload.error||'关系保存失败。');
+    focus=subjectDataId;closeRelationForm();stageStatus.textContent=editing?'关系修改已保存。':'关系已保存并标记为人工确认。';await load();
+  }catch(error){relationFormStatus.textContent=error.message;}
+  finally{relationSave.disabled=false;}
+}
+async function updateRelationReview(edge,action){
+  try{
+    const response=await fetch('/api/library/'+edge.subject_bucket+'/relations/'+encodeURIComponent(edge.id),{
+      method:'PATCH',headers:{'content-type':'application/json'},
+      body:JSON.stringify({action,updated_at:edge.updated_at})});
+    const payload=await response.json();if(!response.ok)throw Error(payload.error||'关系审核失败。');
+    stageStatus.textContent='关系状态已更新。';await load();
+  }catch(error){stageStatus.textContent=error.message;}
+}
 function renderList(){
   const q=filter.value.trim().toLocaleLowerCase(),matches=data.nodes.filter(n=>!q||(n.title+' '+(n.summary||'')+' '+(n.group_name||'')).toLocaleLowerCase().includes(q));
   list.replaceChildren();listTitle.lastElementChild.textContent=matches.length+' 条';
@@ -215,30 +295,66 @@ function overview(){
   reset.hidden=true;renderList();
 }
 function inspect(id){
-  const node=s.all.get(id),edges=adjacent(id),seen=new Set();
+  const node=s.all.get(id),edges=adjacent(id);
   sideTitle.lastElementChild.textContent=node?.title||'条目详情';
   summary.textContent=node?.summary||'暂无条目摘要。';reset.hidden=false;list.replaceChildren();
-  for(const edge of edges){const otherId=edge.source===id?edge.target:edge.source;if(seen.has(otherId))continue;seen.add(otherId);
-    const other=s.all.get(otherId);if(!other)continue;
-    const b=el('button',null,'graph-relation');b.type='button';
-    b.append(el('span',edge.label||'关联','relation-kind'),el('strong',other.title),
+  for(const edge of edges){
+    const otherId=edge.source===id?edge.target:edge.source,other=s.all.get(otherId);if(!other)continue;
+    const entry=el('article',null,'graph-relation-entry '+(edge.type==='semantic'?'is-structured':''));
+    const link=el('button',null,'graph-relation-target');link.type='button';
+    const direction=edge.source===id?node.title+' → '+edge.label+' → '+other.title:other.title+' → '+edge.label+' → '+node.title;
+    link.append(el('span',edge.label||'关联','relation-kind'),el('strong',other.title),
       el('small',(labels[other.bucket]||'库外来源')+' · '+(other.group_name||'未分类')));
-    if(edge.type==='similarity'&&edge.score!=null)b.append(el('small','相似度 '+Math.round(edge.score*100)+'%'));
-    b.onclick=()=>focusNode(otherId);list.append(b);}
+    link.setAttribute('aria-label',direction);link.onclick=()=>focusNode(otherId);entry.append(link);
+    if(edge.type==='similarity'&&edge.score!=null)entry.append(el('small','语义相似度 '+Math.round(edge.score*100)+'%','graph-relation-meta'));
+    if(edge.type==='semantic'){
+      const statusLabel=relationStatusLabels[edge.review_status]||'状态未知';
+      const status=el('span',statusLabel+(edge.stale?' · 关联版本已更新':''),'graph-relation-status status-'+edge.review_status+(edge.stale?' is-stale':''));
+      entry.append(status,el('p',edge.evidence_text||'未记录关系依据。','graph-relation-evidence'));
+      const metadata=el('div',null,'graph-relation-meta');
+      metadata.append(el('span',relationOriginLabels[edge.origin]||'来源未记录'));
+      if(edge.confidence!=null)metadata.append(el('span','置信度 '+Math.round(edge.confidence*100)+'%'));
+      if(edge.review_note)metadata.append(el('span',edge.review_note));
+      if(edge.evidence_title){
+        const sourceLink=el('a','打开依据资料 ↗','graph-relation-source');
+        sourceLink.href='/?tab=library&data_id='+encodeURIComponent(edge.evidence_data_id);sourceLink.target='_blank';sourceLink.rel='noopener';
+        metadata.append(sourceLink);
+      }
+      if(edge.source_locator)metadata.append(el('span','原文位置：'+edge.source_locator));
+      entry.append(metadata);
+      const actions=el('div',null,'graph-relation-actions');
+      if(edge.subject_bucket===bucket){const edit=el('button','修改关系');edit.type='button';edit.onclick=()=>void openRelationForm(edge);actions.append(edit);}
+      if(edge.review_status==='candidate'||edge.review_status==='disputed'){
+        const confirm=el('button','确认关系','is-primary');confirm.type='button';confirm.onclick=()=>void updateRelationReview(edge,'confirm');actions.append(confirm);
+        const reject=el('button','拒绝');reject.type='button';reject.onclick=()=>void updateRelationReview(edge,'reject');actions.append(reject);
+      }else if(edge.review_status==='confirmed'){
+        const dispute=el('button','标记争议');dispute.type='button';dispute.onclick=()=>void updateRelationReview(edge,'dispute');actions.append(dispute);
+      }
+      if(actions.childElementCount)entry.append(actions);
+    }
+    list.append(entry);
+  }
   if(!list.childElementCount)list.append(el('p','暂无已记录或推测的关联。','graph-empty-list'));
 }
 function focusNode(id){
-  focus=id;s.hover=null;renderList();inspect(id);highlight();
+  focus=id;s.hover=null;
+  if(!s.points.has(id)&&s.all.has(id)){
+    const node=s.all.get(id),index=s.nodes.length,angle=index*2.399963,radius=90+38*Math.sqrt(index);
+    s.nodes.push(node);s.points.set(id,{x:s.width/2+Math.cos(angle)*radius,y:s.height/2+Math.sin(angle)*radius});s.vel.set(id,{x:0,y:0});
+    nodeDraw();edgeDraw();
+  }
+  renderList();inspect(id);highlight();
   const p=s.points.get(id);if(p){const r=canvas.getBoundingClientRect(),scale=Math.max(1,s.scale);s.x=r.width/2-p.x*scale;s.y=r.height/2-p.y*scale;setZoom(scale);}
 }
 function choose(id){focus=focus===id?null:id;if(focus)focusNode(focus);else{renderList();overview();highlight();}}
 function initialize(payload){
-  data=payload;s.nodes=payload.nodes||[];s.edges=payload.edges||[];
+  data=payload;s.nodes=[...(payload.nodes||[]),...(payload.connections||[]).slice(0,48)];s.edges=payload.edges||[];s.edgePaths.clear();edgesLayer.replaceChildren();
+  addRelation.disabled=!(payload.nodes||[]).length;
   s.all=new Map([...s.nodes,...(payload.connections||[])].map(n=>[n.data_id,n]));
   s.points=new Map();s.anchors=new Map();s.vel=new Map();
   s.nodes.forEach((n,i)=>{const angle=i*2.399963,r=90+38*Math.sqrt(i);s.points.set(n.data_id,{x:s.width/2+Math.cos(angle)*r,y:s.height/2+Math.sin(angle)*r});s.vel.set(n.data_id,{x:0,y:0});});
   if(focus&&!s.all.has(focus))focus=null;
-  renderList();focus?inspect(focus):overview();empty.hidden=s.nodes.length>0;canvas.hidden=!s.nodes.length;simulate();
+  renderList();focus?inspect(focus):overview();empty.hidden=(payload.nodes||[]).length>0;canvas.hidden=!s.nodes.length;simulate();
 }
 async function load(){
   const token=++version,p=new URLSearchParams({offset:String(offset)});if(focus)p.set('focus',focus);
@@ -248,12 +364,19 @@ async function load(){
     s.width=canvas.clientWidth;s.height=canvas.clientHeight;
     canvas.setAttribute('viewBox','0 0 '+s.width+' '+s.height);
     initialize(payload);stageStatus.textContent=(payload.total||0)+' 个条目 · '+(payload.edges||[]).length+' 条关系';
-    prev.disabled=offset===0;next.disabled=offset+s.nodes.length>=(payload.total||0);
+    prev.disabled=offset===0;next.disabled=offset+(payload.nodes||[]).length>=(payload.total||0);
   }catch(error){if(token===version){stageStatus.textContent=error.message;empty.hidden=false;canvas.hidden=true;}}
   finally{if(token===version)stage.classList.remove('loading');}
 }
 function zoomStep(delta){const r=stage.getBoundingClientRect();setZoom(s.scale+delta,{x:r.width/2,y:r.height/2});}
-minus.onclick=()=>zoomStep(-.15);plus.onclick=()=>zoomStep(.15);fit.onclick=fitGraph;
+addRelation.onclick=()=>void openRelationForm();
+relationCancel.onclick=closeRelationForm;
+relationForm.addEventListener('submit',saveLibraryRelation);
+relationSubject.onchange=()=>{
+  if(editingRelation)return;
+  const currentValue=relationObject.value;
+  setSelectOptions(relationObject,graphRelationNodes().filter(node=>node.data_id!==relationSubject.value),'选择关系对象',currentValue);
+};minus.onclick=()=>zoomStep(-.15);plus.onclick=()=>zoomStep(.15);fit.onclick=fitGraph;
 reset.onclick=()=>{focus=null;s.hover=null;renderList();overview();highlight();};
 prev.onclick=()=>{offset=Math.max(0,offset-pageSize);focus=null;void load();};
 next.onclick=()=>{offset+=pageSize;focus=null;void load();};

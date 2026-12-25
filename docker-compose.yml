@@ -201,8 +201,12 @@ services:
       HOST: 0.0.0.0
       PORT: 4173
       AI_INFRA_DATA_ROOT: /data
+      AI_INFRA_DATA_DIR: ${AI_INFRA_DATA_DIR}
+      MOTIONHARNESS_WORKSPACE_DIR: ${MOTIONHARNESS_WORKSPACE_DIR}
+      VIDEO_WORKSPACE_DIR: ${VIDEO_WORKSPACE_DIR}
+      Y_PLAN_WORKSPACE_DIR: ${Y_PLAN_WORKSPACE_DIR:-}
       CODEX_HOME: /codex
-      AI_BRAIN_CODEX_WORKSPACES: /data|/workspaces/motionharness|/workspaces/video
+      AI_BRAIN_CODEX_WORKSPACES: /data|/workspaces/motionharness|/workspaces/video${Y_PLAN_WORKSPACE_DIR:+|/workspaces/yplan}
       DATABASE_URL: ${DATABASE_URL}
       OLLAMA_BASE_URL: http://ollama:11434
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-bge-m3}
@@ -231,6 +235,10 @@ services:
       - type: bind
         source: ${VIDEO_WORKSPACE_DIR}
         target: /workspaces/video
+        read_only: true
+      - type: bind
+        source: ${Y_PLAN_WORKSPACE_DIR:-${MOTIONHARNESS_WORKSPACE_DIR}}
+        target: /workspaces/yplan
         read_only: true
     depends_on:
       database:

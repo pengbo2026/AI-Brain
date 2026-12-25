@@ -122,7 +122,7 @@ createServer(async (req, res) => {
     if (
       !Array.isArray(input.chunks) ||
       !input.chunks.length ||
-      input.chunks.length > (recapRequest ? 12 : 4) ||
+      input.chunks.length > (recapRequest || input.selection_mode === true ? 12 : 4) ||
       input.chunks.some(
         (c) => typeof c.text !== "string" || c.text.length > 3000,
       )

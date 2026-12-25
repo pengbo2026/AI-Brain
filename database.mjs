@@ -8,6 +8,14 @@ export const pool = process.env.DATABASE_URL
   ? new Pool({ connectionString: process.env.DATABASE_URL, max: 5, connectionTimeoutMillis: 1500 })
   : null;
 
+const analysisEligibilityPredicate = `AND (
+  i.permission_ref = 'user_selected_file'
+  OR m.source_object_type NOT IN ('codex_conversation','codex_task_output')
+  OR coalesce(m.metadata->'source'->>'analysis_eligibility',
+    CASE WHEN m.source_object_type='codex_task_output' THEN 'manual_only' ELSE 'automatic' END) <> 'manual_only'
+  OR coalesce(m.metadata->'source'->>'manual_analysis_requested','false') = 'true'
+)`;
+
 // Upgrade existing local volumes as well as fresh installations. Only take DDL locks on the first upgrade.
 let deletionSchema;
 export function ensureDeletionSchema() {
@@ -38,6 +46,54 @@ export function ensureAssociationSchema() {
     "CREATE INDEX IF NOT EXISTS recap_sessions_chat_idx ON recap_sessions(chat_id,updated_at DESC)"
   ].join(";\n")).catch(error => { associationSchema = null; throw error; });
   return associationSchema;
+}
+export const libraryRelationTypes = Object.freeze({
+  belongs_to: '属于',
+  depends_on: '依赖于',
+  produces: '产出',
+  supports: '支持',
+  contradicts: '反驳',
+  applies_to: '适用于',
+  derived_from: '来源于',
+  related_to: '关联',
+});
+
+let structuredRelationsSchema;
+export function ensureStructuredRelationsSchema() {
+  if (!pool) return Promise.resolve();
+  structuredRelationsSchema ??= pool.query([
+    `CREATE TABLE IF NOT EXISTS library_relations (
+      relation_id text PRIMARY KEY,
+      subject_data_id text NOT NULL,
+      subject_version integer NOT NULL CHECK (subject_version > 0),
+      relation_type text NOT NULL CHECK (relation_type IN ('belongs_to','depends_on','produces','supports','contradicts','applies_to','derived_from','related_to')),
+      object_data_id text NOT NULL,
+      object_version integer NOT NULL CHECK (object_version > 0),
+      evidence_data_id text,
+      evidence_version integer,
+      evidence_text text NOT NULL CHECK (length(trim(evidence_text)) > 0),
+      source_locator text,
+      origin text NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual','analysis_agent','import')),
+      confidence numeric(4,3) CHECK (confidence IS NULL OR (confidence >= 0 AND confidence <= 1)),
+      review_status text NOT NULL DEFAULT 'confirmed' CHECK (review_status IN ('candidate','confirmed','disputed','rejected')),
+      validity_status text NOT NULL DEFAULT 'active' CHECK (validity_status IN ('active','superseded','withdrawn')),
+      review_note text NOT NULL DEFAULT '',
+      created_by text NOT NULL DEFAULT 'local_user',
+      reviewed_by text,
+      reviewed_at timestamptz,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      CHECK (subject_data_id <> object_data_id),
+      CHECK ((evidence_data_id IS NULL) = (evidence_version IS NULL)),
+      FOREIGN KEY (subject_data_id, subject_version) REFERENCES metadata_version(data_id, version) ON DELETE CASCADE,
+      FOREIGN KEY (object_data_id, object_version) REFERENCES metadata_version(data_id, version) ON DELETE CASCADE,
+      FOREIGN KEY (evidence_data_id, evidence_version) REFERENCES metadata_version(data_id, version) ON DELETE CASCADE
+    )`,
+    'CREATE INDEX IF NOT EXISTS library_relations_subject_idx ON library_relations(subject_data_id, subject_version, review_status)',
+    'CREATE INDEX IF NOT EXISTS library_relations_object_idx ON library_relations(object_data_id, object_version, review_status)',
+    'CREATE INDEX IF NOT EXISTS library_relations_evidence_idx ON library_relations(evidence_data_id, evidence_version) WHERE evidence_data_id IS NOT NULL',
+  ].join(';\n')).catch(error => { structuredRelationsSchema = null; throw error; });
+  return structuredRelationsSchema;
 }
 export async function getIntakeTrend() {
   if (!pool) throw new Error('数据库尚未连接');
@@ -98,8 +154,9 @@ function typeCodeFor(record) {
     codex_skill: 'DT-SRC-CODEX-SKILL',
     codex_mcp_config: 'DT-SRC-CODEX-MCP-CONFIG',
     codex_project_instruction: 'DT-SRC-CODEX-PROJECT-INSTRUCTION',
+    other: 'DT-SRC-OTHER',
   };
-  return typeCodes[record.source.source_object_type] || 'DT-SRC-CODEX-OTHER';
+  return typeCodes[record.source.source_object_type] || 'DT-SRC-OTHER';
 }
 
 function metadataFor(record) {
@@ -229,6 +286,33 @@ async function insertRecord(client, record) {
   return true;
 }
 
+let embeddingBackfillRunning = false;
+const pendingEmbeddingDataIds = new Set();
+
+function scheduleEmbeddingBackfill(dataIds) {
+  if (!pool || !Array.isArray(dataIds)) return;
+  for (const dataId of dataIds) {
+    if (typeof dataId === 'string' && dataId.trim()) pendingEmbeddingDataIds.add(dataId.trim());
+  }
+  if (embeddingBackfillRunning) return;
+  embeddingBackfillRunning = true;
+  void (async () => {
+    try {
+      while (pendingEmbeddingDataIds.size > 0) {
+        const batch = [...pendingEmbeddingDataIds].slice(0, 16);
+        batch.forEach((dataId) => pendingEmbeddingDataIds.delete(dataId));
+        try {
+          await createMissingEmbeddings(batch);
+        } catch (error) {
+          console.warn(`Embedding backfill deferred for ${batch.length} record(s): ${error.message}`);
+        }
+      }
+    } finally {
+      embeddingBackfillRunning = false;
+    }
+  })();
+}
+
 async function createMissingEmbeddings(dataIds) {
   if (dataIds.length === 0) return;
   const missing = await pool.query(
@@ -255,16 +339,20 @@ async function createMissingEmbeddings(dataIds) {
   }
 }
 
-async function insertUpdatedCodexSession(client, record) {
+async function insertUpdatedCodexSession(client, record, { restoreDeleted = false } = {}) {
   const metadata = metadataFor(record);
   const isChatEdit = record.edited_in_chat_version === record.asset_version;
   await client.query(
     `UPDATE metadata_main
         SET trace_id = $2, type_code = $3, source_object_type = $4, title = $5,
             file_ref = $6, content_hash = $7, current_version = $8,
-            status = CASE WHEN metadata_main.status = 'deleted' THEN 'deleted' ELSE $9 END,
+            status = CASE
+              WHEN metadata_main.status = 'transit' THEN 'transit'
+              WHEN metadata_main.status = 'deleted' AND NOT $14::boolean THEN 'deleted'
+              ELSE $9 END,
             sensitivity = $10, updated_at = $11, schema_version = $12,
-            metadata = CASE WHEN metadata_main.status = 'deleted'
+            metadata = CASE WHEN metadata_main.status = 'transit'
+                  OR (metadata_main.status = 'deleted' AND NOT $14::boolean)
               THEN metadata_main.metadata || $13::jsonb
               ELSE $13::jsonb END
       WHERE data_id = $1`,
@@ -282,6 +370,7 @@ async function insertUpdatedCodexSession(client, record) {
       record.updated_at || record.ingested_at,
       record.schema_version,
       JSON.stringify(metadata),
+      restoreDeleted,
     ],
   );
 
@@ -409,9 +498,9 @@ async function refreshLegacyCodexTitle(client, record, existing, expectedTitle =
   return true;
 }
 
-async function upsertCodexSession(client, record) {
+async function upsertCodexSession(client, record, { restoreDeleted = false } = {}) {
   const existing = await client.query(
-    'SELECT current_version, title, metadata FROM metadata_main WHERE data_id = $1 FOR UPDATE',
+    'SELECT current_version, title, metadata, status FROM metadata_main WHERE data_id = $1 FOR UPDATE',
     [record.data_id],
   );
   if (existing.rowCount === 0) return insertRecord(client, record);
@@ -422,7 +511,7 @@ async function upsertCodexSession(client, record) {
     }
     return false;
   }
-  await insertUpdatedCodexSession(client, record);
+  await insertUpdatedCodexSession(client, record, { restoreDeleted: restoreDeleted && current.status === 'deleted' });
   return true;
 }
 
@@ -484,13 +573,27 @@ export async function saveRecordToDatabase(record) {
   return inserted;
 }
 
-export async function saveCodexSessionToDatabase(record) {
+export async function getCodexRecordLibraryState(dataId) {
+  if (!pool) return { configured: false, status: null, current_version: null, content_hash: null };
+  const { rows: [record] } = await pool.query(
+    "SELECT status, current_version, content_hash FROM metadata_main WHERE data_id = $1 AND bucket = 'information'",
+    [dataId],
+  );
+  return {
+    configured: true,
+    status: record?.status || null,
+    current_version: record ? Number(record.current_version) : null,
+    content_hash: record?.content_hash || null,
+  };
+}
+
+export async function saveCodexSessionToDatabase(record, { restoreDeleted = false } = {}) {
   if (!pool) return false;
   const client = await pool.connect();
   let changed;
   try {
     await client.query('BEGIN');
-    changed = await upsertCodexSession(client, record);
+    changed = await upsertCodexSession(client, record, { restoreDeleted });
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK');
@@ -498,13 +601,7 @@ export async function saveCodexSessionToDatabase(record) {
   } finally {
     client.release();
   }
-  if (changed) {
-    try {
-      await createMissingEmbeddings([record.data_id]);
-    } catch (error) {
-      console.warn(`Embedding generation deferred for ${record.data_id}: ${error.message}`);
-    }
-  }
+  if (changed) scheduleEmbeddingBackfill([record.data_id]);
   return changed;
 }
 
@@ -546,11 +643,7 @@ export async function syncSidecarRecords(records) {
   } finally {
     client.release();
   }
-  try {
-    await createMissingEmbeddings(records.map((record) => record.data_id));
-  } catch (error) {
-    console.warn(`Embedding backfill deferred: ${error.message}`);
-  }
+  scheduleEmbeddingBackfill(records.map((record) => record.data_id));
 }
 
 export async function listDatabaseRecords({ query = '', kind = 'all', dataIds, sourceObjectId } = {}) {
@@ -793,10 +886,190 @@ export async function findRecapSources(theme, terms, limit = 24) {
   }));
 }
 
+export function validateLibraryRelationInput(body) {
+  const subjectDataId = typeof body?.subject_data_id === 'string' ? body.subject_data_id.trim() : '';
+  const objectDataId = typeof body?.object_data_id === 'string' ? body.object_data_id.trim() : '';
+  const relationType = typeof body?.relation_type === 'string' ? body.relation_type.trim() : '';
+  const evidenceText = typeof body?.evidence_text === 'string' ? body.evidence_text.trim() : '';
+  const evidenceDataId = typeof body?.evidence_data_id === 'string' ? body.evidence_data_id.trim() : '';
+  const sourceLocator = typeof body?.source_locator === 'string' ? body.source_locator.trim() : '';
+  if (!subjectDataId || subjectDataId.length > 160 || !objectDataId || objectDataId.length > 160
+      || subjectDataId === objectDataId || !Object.hasOwn(libraryRelationTypes, relationType)
+      || !evidenceText || evidenceText.length > 4000 || evidenceDataId.length > 160 || sourceLocator.length > 1000) {
+    throw Object.assign(new Error('请填写两个不同条目、关系类型和不超过 4000 字的关系依据。'), { status: 400 });
+  }
+  return {
+    subject_data_id: subjectDataId,
+    object_data_id: objectDataId,
+    relation_type: relationType,
+    evidence_data_id: evidenceDataId || null,
+    evidence_text: evidenceText,
+    source_locator: sourceLocator || null,
+  };
+}
+
+export async function listLibraryRelationSources(limit = 200) {
+  if (!pool) throw Object.assign(new Error('本机数据库尚未就绪。'), { status: 503 });
+  await ensureStructuredRelationsSchema();
+  const safeLimit = Number.isInteger(limit) ? Math.max(1, Math.min(500, limit)) : 200;
+  const { rows } = await pool.query(
+    `SELECT m.data_id,m.title,m.current_version AS version,m.updated_at
+       FROM metadata_main m JOIN information_assets i
+         ON i.data_id=m.data_id AND i.version=m.current_version
+      WHERE m.bucket='information' AND m.status='ready' AND i.extraction_status='ready'
+        AND length(i.extracted_text)>0
+      ORDER BY m.updated_at DESC,m.data_id LIMIT $1`,
+    [safeLimit],
+  );
+  return rows;
+}
+export async function createLibraryRelation(bucket, body, actor = 'local_user') {
+  if (!libraryBuckets[bucket]) throw Object.assign(new Error('选择的资料库类型无效。'), { status: 400 });
+  if (!pool) throw Object.assign(new Error('本机数据库尚未就绪。'), { status: 503 });
+  await ensureStructuredRelationsSchema();
+  const input = validateLibraryRelationInput(body);
+  const client = await pool.connect();
+  const relationId = 'rel_' + randomUUID();
+  try {
+    await client.query('BEGIN');
+    const ids = [input.subject_data_id, input.object_data_id, ...(input.evidence_data_id ? [input.evidence_data_id] : [])];
+    const { rows } = await client.query(
+      `SELECT data_id,bucket,current_version,status,trace_id
+         FROM metadata_main WHERE data_id=ANY($1::text[]) FOR SHARE`, [ids]);
+    const records = new Map(rows.map(row => [row.data_id, row]));
+    const subject = records.get(input.subject_data_id);
+    const target = records.get(input.object_data_id);
+    const evidence = input.evidence_data_id ? records.get(input.evidence_data_id) : null;
+    const visibleStatuses = new Set(['ready','published','confirmed','candidate']);
+    if (!subject || subject.bucket !== bucket || !visibleStatuses.has(subject.status)
+        || !target || !visibleStatuses.has(target.status)
+        || (input.evidence_data_id && (!evidence || evidence.bucket !== 'information' || !visibleStatuses.has(evidence.status)))) {
+      throw Object.assign(new Error('关系中的条目或来源已变化，请刷新图谱后重试。'), { status: 409 });
+    }
+    const { rows: [relation] } = await client.query(
+      `INSERT INTO library_relations (
+         relation_id,subject_data_id,subject_version,relation_type,object_data_id,object_version,
+         evidence_data_id,evidence_version,evidence_text,source_locator,origin,confidence,
+         review_status,created_by,reviewed_by,reviewed_at,review_note
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'manual',1,'confirmed',$11,$11,now(),'由用户在数据图谱中手动建立')
+       RETURNING *`,
+      [relationId,input.subject_data_id,subject.current_version,input.relation_type,input.object_data_id,target.current_version,
+        input.evidence_data_id,evidence?.current_version ?? null,input.evidence_text,input.source_locator,actor]);
+    await client.query(
+      `INSERT INTO audit_events(event_id,event_type,data_id,trace_id,actor_ref,purpose,result,event_data)
+       VALUES($1,'library_relation_created',$2,$3,$4,'create_structured_library_relation','confirmed',$5::jsonb)`,
+      ['audit_' + randomUUID(),subject.data_id,subject.trace_id,actor,JSON.stringify({
+        relation_id:relationId,object_data_id:target.data_id,relation_type:input.relation_type,
+        evidence_data_id:evidence?.data_id ?? null,evidence_text:input.evidence_text,source_locator:input.source_locator,
+      })]);
+    await client.query('COMMIT');
+    return relation;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+export async function updateLibraryRelation(bucket, relationId, body, actor = 'local_user') {
+  if (!libraryBuckets[bucket]) throw Object.assign(new Error('选择的资料库类型无效。'), { status: 400 });
+  if (!pool) throw Object.assign(new Error('本机数据库尚未就绪。'), { status: 503 });
+  await ensureStructuredRelationsSchema();
+  if (typeof relationId !== 'string' || relationId.length > 200 || typeof body?.updated_at !== 'string'
+      || !Number.isFinite(Date.parse(body.updated_at))) {
+    throw Object.assign(new Error('关系记录已变化，请刷新图谱后重试。'), { status: 409 });
+  }
+  const action = body.action;
+  if (!['edit','confirm','dispute','reject'].includes(action)) {
+    throw Object.assign(new Error('请选择有效的关系操作。'), { status: 400 });
+  }
+  const reviewNote = typeof body.reason === 'string' ? body.reason.trim() : '';
+  if (reviewNote.length > 2000) throw Object.assign(new Error('审核说明不能超过 2000 字。'), { status: 400 });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [current] } = await client.query(
+      `SELECT r.*,m.bucket AS subject_bucket,m.status AS subject_status,m.trace_id AS subject_trace_id,
+              target.status AS object_status
+         FROM library_relations r
+         JOIN metadata_main m ON m.data_id=r.subject_data_id
+         JOIN metadata_main target ON target.data_id=r.object_data_id
+        WHERE r.relation_id=$1 FOR UPDATE OF r`, [relationId]);
+    if (!current || current.subject_bucket !== bucket) {
+      throw Object.assign(new Error('这条关系已不存在或不属于当前资料库。'), { status: 404 });
+    }
+    const visibleStatuses = new Set(['ready','published','confirmed','candidate']);
+    if (!visibleStatuses.has(current.subject_status) || !visibleStatuses.has(current.object_status)) {
+      throw Object.assign(new Error('关系主体或对象已不在可编辑状态，请刷新图谱后重试。'), { status: 409 });
+    }
+    if (new Date(current.updated_at).getTime() !== Date.parse(body.updated_at)) {
+      throw Object.assign(new Error('这条关系已被其他操作更新，请刷新后重试。'), { status: 409 });
+    }
+    let updated;
+    if (action === 'edit') {
+      const input = validateLibraryRelationInput({
+        subject_data_id:current.subject_data_id,
+        object_data_id:body.object_data_id ?? current.object_data_id,
+        relation_type:body.relation_type,
+        evidence_data_id:Object.hasOwn(body, 'evidence_data_id') ? body.evidence_data_id : current.evidence_data_id,
+        evidence_text:body.evidence_text,
+        source_locator:Object.hasOwn(body, 'source_locator') ? body.source_locator : (current.source_locator || ''),
+      });
+      const ids = [input.object_data_id, ...(input.evidence_data_id ? [input.evidence_data_id] : [])];
+      const { rows } = await client.query(
+        `SELECT data_id,bucket,current_version,status FROM metadata_main
+          WHERE data_id=ANY($1::text[]) FOR SHARE`, [ids]);
+      const records = new Map(rows.map(row => [row.data_id,row]));
+      const target = records.get(input.object_data_id);
+      const evidence = input.evidence_data_id ? records.get(input.evidence_data_id) : null;
+      if (!target || !visibleStatuses.has(target.status)
+          || (input.evidence_data_id && (!evidence || evidence.bucket !== 'information' || !visibleStatuses.has(evidence.status)))) {
+        throw Object.assign(new Error('关系目标或来源资料已变化，请刷新后重试。'), { status: 409 });
+      }
+      const { rows: [row] } = await client.query(
+        `UPDATE library_relations SET object_data_id=$2,object_version=$3,relation_type=$4,
+           evidence_data_id=$5,evidence_version=$6,evidence_text=$7,source_locator=$8,updated_at=now()
+         WHERE relation_id=$1 RETURNING *`,
+        [relationId,input.object_data_id,target.current_version,input.relation_type,input.evidence_data_id,
+          evidence?.current_version ?? null,input.evidence_text,input.source_locator]);
+      updated = row;
+    } else {
+      const reviewAllowed = {
+        confirm: ['candidate','disputed'],
+        dispute: ['candidate','confirmed'],
+        reject: ['candidate','confirmed','disputed'],
+      }[action];
+      if (!reviewAllowed.includes(current.review_status)) {
+        throw Object.assign(new Error('当前关系状态不支持这项审核操作。'), { status: 409 });
+      }
+      const status = {confirm:'confirmed',dispute:'disputed',reject:'rejected'}[action];
+      const note = reviewNote || ({confirm:'人工确认关系',dispute:'人工标记为有争议',reject:'人工拒绝关系'}[action]);
+      const { rows: [row] } = await client.query(
+        `UPDATE library_relations SET review_status=$2,review_note=$3,reviewed_by=$4,
+           reviewed_at=now(),updated_at=now() WHERE relation_id=$1 RETURNING *`,
+        [relationId,status,note,actor]);
+      updated = row;
+    }
+    await client.query(
+      `INSERT INTO audit_events(event_id,event_type,data_id,trace_id,actor_ref,purpose,result,event_data)
+       VALUES($1,'library_relation_updated',$2,$3,$4,'review_structured_library_relation',$5,$6::jsonb)`,
+      ['audit_' + randomUUID(),current.subject_data_id,current.subject_trace_id,actor,
+        action === 'edit' ? 'edited' : updated.review_status,
+        JSON.stringify({relation_id:relationId,action,before:current,after:updated,reason:reviewNote})]);
+    await client.query('COMMIT');
+    return updated;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
 export async function libraryGraph(bucket, offset = 0, focus = null) {
   if (!pool) throw Object.assign(new Error('本机数据库尚未就绪。'),{status:503});
   const config = libraryBuckets[bucket];
   if (!config) throw new Error('选择的资料库类型无效。');
+  await ensureStructuredRelationsSchema();
   const nodesResult = await pool.query(
     `SELECT m.data_id,m.title,m.current_version AS version,m.bucket,
             left(coalesce(${config.content},''),260) AS summary,
@@ -808,7 +1081,8 @@ export async function libraryGraph(bucket, offset = 0, focus = null) {
     [bucket, offset],
   );
   const nodes = nodesResult.rows;
-  if (!nodes.length) return {nodes,edges:[],total:0};
+  if (!nodes.length) return {nodes,edges:[],total:0,relation_types:libraryRelationTypes};
+  const scopeIds = focus ? [focus] : nodes.map(node => node.data_id);
   const explicitResult = await pool.query(
     `SELECT DISTINCT r.from_data_id,r.to_data_id,r.relation_type,a.title AS from_title,b.title AS to_title,
             a.bucket AS from_bucket,b.bucket AS to_bucket
@@ -818,7 +1092,25 @@ export async function libraryGraph(bucket, offset = 0, focus = null) {
         AND a.status IN ('ready','published','confirmed','candidate') AND b.status IN ('ready','published','confirmed','candidate')
         AND r.from_version=a.current_version AND coalesce(r.to_version,b.current_version)=b.current_version
       ORDER BY r.from_data_id,r.to_data_id,r.relation_type LIMIT 360`,
-    [focus ? [focus] : nodes.map(node => node.data_id)],
+    [scopeIds],
+  );
+  const semanticResult = await pool.query(
+    `SELECT r.relation_id,r.subject_data_id,r.subject_version,r.relation_type,
+            r.object_data_id,r.object_version,r.evidence_data_id,r.evidence_version,
+            r.evidence_text,r.source_locator,r.origin,r.confidence,r.review_status,r.review_note,r.updated_at,
+            a.title AS subject_title,a.bucket AS subject_bucket,a.current_version AS current_subject_version,
+            b.title AS object_title,b.bucket AS object_bucket,b.current_version AS current_object_version,
+            e.title AS evidence_title,e.current_version AS current_evidence_version
+       FROM library_relations r
+       JOIN metadata_main a ON a.data_id=r.subject_data_id
+       JOIN metadata_main b ON b.data_id=r.object_data_id
+       LEFT JOIN metadata_main e ON e.data_id=r.evidence_data_id
+      WHERE (a.data_id=ANY($1::text[]) OR b.data_id=ANY($1::text[]))
+        AND a.status NOT IN ('transit','deleted') AND b.status NOT IN ('transit','deleted')
+        AND r.validity_status='active'
+      ORDER BY CASE r.review_status WHEN 'candidate' THEN 0 WHEN 'disputed' THEN 1 WHEN 'confirmed' THEN 2 ELSE 3 END,
+               r.updated_at DESC,r.relation_id LIMIT 360`,
+    [scopeIds],
   );
   const inferredResult = await pool.query(
     `WITH vectors AS (
@@ -842,21 +1134,35 @@ export async function libraryGraph(bucket, offset = 0, focus = null) {
   function add(id,title,bucketName) {
     if (!visible.has(id) && !connections.has(id)) connections.set(id,{data_id:id,title,bucket:bucketName});
   }
-  const relationLabels = {derived_from:'溯源原件',codex_session_produced_file:'Codex 会话产出'};
+  const sourceLabels = {derived_from:'溯源原件',codex_session_produced_file:'Codex 会话产出'};
   const edges = [
     ...explicitResult.rows.map(edge => {
       add(edge.from_data_id,edge.from_title,edge.from_bucket);
       add(edge.to_data_id,edge.to_title,edge.to_bucket);
-      return {source:edge.from_data_id,target:edge.to_data_id,type:'source',
-        label:relationLabels[edge.relation_type] || '来源关联'};
+      return {id:'source:'+edge.from_data_id+':'+edge.to_data_id+':'+edge.relation_type,
+        source:edge.from_data_id,target:edge.to_data_id,type:'source',
+        label:sourceLabels[edge.relation_type] || '来源关联'};
+    }),
+    ...semanticResult.rows.map(edge => {
+      add(edge.subject_data_id,edge.subject_title,edge.subject_bucket);
+      add(edge.object_data_id,edge.object_title,edge.object_bucket);
+      return {id:edge.relation_id,source:edge.subject_data_id,target:edge.object_data_id,type:'semantic',
+        label:libraryRelationTypes[edge.relation_type] || edge.relation_type,review_status:edge.review_status,
+        subject_bucket:edge.subject_bucket,object_bucket:edge.object_bucket,
+        review_note:edge.review_note,evidence_data_id:edge.evidence_data_id,evidence_title:edge.evidence_title,
+        evidence_text:edge.evidence_text,source_locator:edge.source_locator,origin:edge.origin,
+        confidence:edge.confidence===null?null:Number(edge.confidence),updated_at:edge.updated_at,
+        stale:Boolean(edge.subject_version!==edge.current_subject_version || edge.object_version!==edge.current_object_version
+          || (edge.evidence_data_id && edge.evidence_version!==edge.current_evidence_version))};
     }),
     ...inferredResult.rows.map(edge => {
       add(edge.source_id,edge.source_title,bucket);
       add(edge.target_id,edge.target_title,bucket);
-      return {source:edge.source_id,target:edge.target_id,type:'similarity',score:Number(edge.score),label:'内容相似'};
+      return {id:'similarity:'+edge.source_id+':'+edge.target_id,source:edge.source_id,target:edge.target_id,
+        type:'similarity',score:Number(edge.score),label:'内容相似'};
     }),
   ];
-  return {nodes,edges,connections:[...connections.values()],total:nodes[0].total};
+  return {nodes,edges,connections:[...connections.values()],total:nodes[0].total,relation_types:libraryRelationTypes};
 }
 export async function editLibraryEntry(bucket, dataId, body, actor = 'local_user') {
   const config = libraryBuckets[bucket];
@@ -1183,6 +1489,7 @@ export async function moveAnalysisQueueToTransit({ dataIds, actor = 'local_user'
           AND m.status NOT IN ('transit', 'deleted')
           AND i.analysis_deleted_at IS NULL AND m.source_object_type <> 'codex_system_storage_copy'
           AND coalesce(m.metadata->'source'->>'analysis_disposition', '') <> 'skip_dependency'
+          ${analysisEligibilityPredicate}
           AND i.extraction_status = 'ready'
           AND length(i.extracted_text) > 0
           ${idFilter}
@@ -1473,9 +1780,10 @@ export async function searchDatabaseSemantically({ query, bucket, kind = 'all', 
   return items;
 }
 
-export async function listPendingAnalysisDataIds(limit = 5, dataIds = null) {
+export async function listPendingAnalysisDataIds(limit = 5, dataIds = null, { includeCompleted = false } = {}) {
   if (!pool) return null;
   const selectionFilter = Array.isArray(dataIds) ? 'AND m.data_id = ANY($2::text[])' : '';
+  const progressFilter = includeCompleted ? '' : 'AND coalesce(progress.analyzed_end, 0) < length(i.extracted_text)';
   const parameters = Array.isArray(dataIds) ? [limit, dataIds] : [limit];
   const result = await pool.query(
     `SELECT m.data_id, m.current_version, coalesce(progress.analyzed_end, 0) AS analysis_offset
@@ -1484,15 +1792,16 @@ export async function listPendingAnalysisDataIds(limit = 5, dataIds = null) {
        LEFT JOIN LATERAL (
          SELECT max(r.input_end) AS analyzed_end, max(r.completed_at) AS last_completed
            FROM agent_analysis_runs r
-          WHERE r.data_id = m.data_id AND r.source_version = m.current_version AND r.status = 'completed' AND r.analysis_version<>'recap-v1'
+          WHERE r.data_id = m.data_id AND r.source_version = m.current_version AND r.status = 'completed' AND r.analysis_version NOT IN ('recap-v1','conversation-selection-v1')
        ) progress ON true
       WHERE m.bucket = 'information'
         AND m.status NOT IN ('transit','deleted')
         AND i.analysis_deleted_at IS NULL AND m.source_object_type <> 'codex_system_storage_copy'
         AND coalesce(m.metadata->'source'->>'analysis_disposition', '') <> 'skip_dependency'
+          ${analysisEligibilityPredicate}
         AND i.extraction_status = 'ready'
         AND length(i.extracted_text) > 0
-        AND coalesce(progress.analyzed_end, 0) < length(i.extracted_text)
+        ${progressFilter}
         ${selectionFilter}
       ORDER BY length(i.extracted_text), coalesce(progress.last_completed, m.ingested_at), m.ingested_at, m.data_id
       LIMIT $1`,
@@ -1545,7 +1854,7 @@ export async function listAnalysisRecords({ status = 'pending', limit = 200, off
                 (array_agg(r.error_message ORDER BY r.started_at DESC)
                   FILTER (WHERE r.status = 'failed'))[1] AS latest_run_error
            FROM agent_analysis_runs r
-          WHERE r.data_id = m.data_id AND r.source_version = m.current_version AND r.analysis_version<>'recap-v1'
+          WHERE r.data_id = m.data_id AND r.source_version = m.current_version AND r.analysis_version NOT IN ('recap-v1','conversation-selection-v1')
        ) progress ON true
        LEFT JOIN LATERAL (
          SELECT jsonb_agg(jsonb_build_object(
@@ -1564,6 +1873,7 @@ export async function listAnalysisRecords({ status = 'pending', limit = 200, off
         AND m.status NOT IN ('transit','deleted')
         AND i.analysis_deleted_at IS NULL AND m.source_object_type <> 'codex_system_storage_copy'
         AND coalesce(m.metadata->'source'->>'analysis_disposition', '') <> 'skip_dependency'
+          ${analysisEligibilityPredicate}
         AND i.extraction_status = 'ready'
         AND length(i.extracted_text) > 0
         AND ${statusFilter}
@@ -1616,12 +1926,13 @@ export async function getAnalysisQueueCounts() {
           LEFT JOIN LATERAL (
             SELECT max(r.input_end) AS analyzed_end
               FROM agent_analysis_runs r
-             WHERE r.data_id = m.data_id AND r.source_version = m.current_version AND r.status = 'completed' AND r.analysis_version<>'recap-v1'
+             WHERE r.data_id = m.data_id AND r.source_version = m.current_version AND r.status = 'completed' AND r.analysis_version NOT IN ('recap-v1','conversation-selection-v1')
           ) progress ON true
          WHERE m.bucket = 'information'
            AND m.status NOT IN ('transit','deleted')
            AND i.analysis_deleted_at IS NULL AND m.source_object_type <> 'codex_system_storage_copy'
            AND coalesce(m.metadata->'source'->>'analysis_disposition', '') <> 'skip_dependency'
+          ${analysisEligibilityPredicate}
            AND i.extraction_status = 'ready'
            AND length(i.extracted_text) > 0
            AND coalesce(progress.analyzed_end, 0) < length(i.extracted_text)) AS pending_count,
@@ -1631,12 +1942,14 @@ export async function getAnalysisQueueCounts() {
           FROM agent_analysis_runs failed
           JOIN metadata_main m ON m.data_id=failed.data_id AND m.current_version=failed.source_version
           JOIN information_assets i ON i.data_id=m.data_id AND i.version=m.current_version
-         WHERE failed.status = 'failed' AND m.status NOT IN ('deleted','transit') AND i.analysis_deleted_at IS NULL
+         WHERE failed.status = 'failed' AND failed.analysis_version <> 'conversation-selection-v1'
+           AND m.status NOT IN ('deleted','transit') AND i.analysis_deleted_at IS NULL
+           ${analysisEligibilityPredicate}
            AND NOT EXISTS (
              SELECT 1 FROM agent_analysis_runs succeeded
               WHERE succeeded.data_id = failed.data_id
                 AND succeeded.source_version = failed.source_version
-                AND succeeded.analysis_version<>'recap-v1'
+                AND succeeded.analysis_version NOT IN ('recap-v1','conversation-selection-v1')
                 AND succeeded.input_start = failed.input_start
                 AND succeeded.input_end > succeeded.input_start
                 AND succeeded.status = 'completed'
